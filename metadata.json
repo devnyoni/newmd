@@ -1,0 +1,6 @@
+{
+  "name": "XERO-MD",
+  "description": "XERO-MD Mini WhatsApp Bot with instant pairing code auto-deploy, auto channel join, and Heroku deployment support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
