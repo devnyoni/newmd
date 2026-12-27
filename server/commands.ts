@@ -38,6 +38,7 @@ import {
 import { runExtraCommand } from './extraCommands.ts';
 import { lookupPhoneMeta, runExtendedCommand } from './extendedCommands.ts';
 import { autoUpdater } from './autoUpdater.ts';
+import { pluginLoader } from './pluginLoader.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -2196,6 +2197,63 @@ export async function runCoreCommand(params: {
     senderNumber,
   });
   if (dynamicReply) return dynamicReply;
+
+  // List / reload standalone plugins inside /plugins/*.mjs
+  if (cmd === 'plugins' || cmd === 'listplugins') {
+    const list = pluginLoader.listPlugins();
+    if (!list.length) {
+      return {
+        text: `📦 *Standalone Plugins (0)*\nAdd any *.mjs* or *.js* file to the *plugins/* folder — it auto-loads without restarting the bot.`,
+      };
+    }
+    const lines = list.map(
+      (pl, i) =>
+        `${i + 1}. *${p}${pl.name}*${pl.aliases.length ? ` _(${pl.aliases.map((a) => `${p}${a}`).join(', ')})_` : ''}\n    📄 \`plugins/${pl.file}\` — ${pl.description}`
+    );
+    return {
+      text: [
+        `*╭┈〔 ${settings.botName} PLUGINS (${list.length}) 〕┈⊷*`,
+        ...lines,
+        `*╰────────────────────────⊷*`,
+        `_Drop a new *.mjs* file into *plugins/* or run *${p}reloadplugins*._`,
+      ].join('\n'),
+    };
+  }
+
+  if (cmd === 'reloadplugins') {
+    if (!isOwner) {
+      return { text: `🔒 *Owner Only:* Only the bot owner can reload plugins.` };
+    }
+    const res = await pluginLoader.reload();
+    return {
+      text: [
+        `🔄 *Plugins Reloaded!*`,
+        `• Loaded: *${res.loaded}* file(s)`,
+        ...(res.errors.length ? [`• Skipped: ${res.errors.join(' | ').slice(0, 200)}`] : []),
+      ].join('\n'),
+    };
+  }
+
+  // Execute standalone plugin cleanly in web simulator too
+  if (pluginLoader.hasPlugin(cmd)) {
+    let simReply = '';
+    await pluginLoader.executeLive(cmd, {
+      cmd,
+      args,
+      rawArgs,
+      settings,
+      runtimeMs,
+      senderNumber: senderNumber || settings.ownerNumber,
+      isOwner,
+      prefix: p,
+      reply: async (txt) => {
+        simReply = simReply ? `${simReply}\n${txt}` : txt;
+      },
+      react: async () => {},
+      log: () => {},
+    });
+    if (simReply) return { text: simReply };
+  }
 
   // --- GAMES, UTILITY, EXTRA AI, ANIME, FUN, MAIN, SEARCH, TOOLS ---
   const extra = await runExtraCommand({
@@ -4993,6 +5051,35 @@ export async function handleWhatsAppMessage(params: {
       );
     }
     return;
+  }
+
+  // --- STANDALONE PLUGINS (/plugins/*.mjs) — isolated in try/catch so a plugin error never crashes the bot ---
+  if (pluginLoader.hasPlugin(cmd)) {
+    const pluginExec = await pluginLoader.executeLive(cmd, {
+      cmd,
+      args,
+      rawArgs,
+      settings,
+      runtimeMs,
+      senderNumber,
+      isOwner,
+      prefix,
+      sessionPhone,
+      remoteJid,
+      sock,
+      msg,
+      reply: async (txt) => {
+        const sent = await sock
+          .sendMessage(remoteJid, { text: txt, contextInfo, linkPreview: null }, { quoted: msg })
+          .catch(() => undefined);
+        rememberBotSentId(sent?.key?.id);
+      },
+      react: async (emoji) => {
+        await sock.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } }).catch(() => {});
+      },
+      log: onLog,
+    });
+    if (pluginExec.handled) return;
   }
 
   // --- STANDARD / AI / ANIME / MEDIA / UTILITY ---

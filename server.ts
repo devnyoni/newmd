@@ -5,6 +5,7 @@ import path from 'path';
 import { botManager } from './server/botManager.ts';
 import { runCoreCommand } from './server/commands.ts';
 import { autoUpdater } from './server/autoUpdater.ts';
+import { pluginLoader } from './server/pluginLoader.ts';
 import { DEFAULT_SESSION_SETTINGS } from './shared/botData.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -304,6 +305,14 @@ async function startServer() {
     });
   });
 
+  // Standalone command plugins endpoint (/plugins/*.mjs)
+  app.get('/api/plugins', (_req, res) => {
+    res.json({
+      plugins: pluginLoader.listPlugins(),
+      lastError: pluginLoader.getLastError(),
+    });
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -328,6 +337,7 @@ async function startServer() {
     console.log(`XERO-MD server running on http://0.0.0.0:${PORT}`);
     botManager.addLog(`XERO-MD server started on port ${PORT}`);
     autoUpdater.start((msg) => botManager.addLog(msg));
+    pluginLoader.start((msg) => botManager.addLog(msg));
     botManager.restoreAllSessions().catch(() => {});
 
     // Built-in self-ping keep-alive every 10 min (prevents Heroku Eco dyno sleeping after 30 min)
@@ -344,6 +354,7 @@ async function startServer() {
   const shutdown = async (signal: string) => {
     botManager.addLog(`Received ${signal}; flushing sessions safely...`);
     autoUpdater.stop();
+    pluginLoader.stop();
     await botManager.flushAll();
     server.close(() => {
       process.exit(0);
