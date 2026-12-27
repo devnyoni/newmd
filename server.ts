@@ -6,6 +6,7 @@ import { botManager } from './server/botManager.ts';
 import { runCoreCommand } from './server/commands.ts';
 import { autoUpdater } from './server/autoUpdater.ts';
 import { pluginLoader } from './server/pluginLoader.ts';
+import { gcSecurity } from './server/gcSecurity.ts';
 import { DEFAULT_SESSION_SETTINGS } from './shared/botData.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -311,6 +312,11 @@ async function startServer() {
       plugins: pluginLoader.listPlugins(),
       lastError: pluginLoader.getLastError(),
     });
+  });
+
+  // Defensive Group Security status & moderation logs endpoint
+  app.get('/api/gc-security', (_req, res) => {
+    res.json(gcSecurity.getOverview());
   });
 
   if (!IS_PROD) {

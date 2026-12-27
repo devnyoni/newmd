@@ -39,6 +39,7 @@ import { runExtraCommand } from './extraCommands.ts';
 import { lookupPhoneMeta, runExtendedCommand } from './extendedCommands.ts';
 import { autoUpdater } from './autoUpdater.ts';
 import { pluginLoader } from './pluginLoader.ts';
+import { gcSecurity } from './gcSecurity.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -2309,6 +2310,12 @@ export async function runCoreCommand(params: {
     };
   }
 
+  if (cmd === 'gcsecurity' || cmd === 'gcsec' || cmd === 'security') {
+    return {
+      text: gcSecurity.buildStatusCard(chatKey || 'preview-group', settings.botName, p),
+    };
+  }
+
   return {
     text: `Unknown command *${p}${cmd}*. Send *${p}menu* to view all ${BOT_CONFIG.totalCommands} commands.`,
   };
@@ -3135,6 +3142,26 @@ export async function handleWhatsAppMessage(params: {
   }
 
   if (!text) return;
+
+  // Defensive Group Security guard (.gcsecurity): activity tracking, anti-spam flood, link guard, warnings & admin alerts
+  if (isGroupChat) {
+    const gcCfg = gcSecurity.getConfig(remoteJid);
+    const isAdminForGuard = gcCfg.enabled && !isOwner
+      ? await isGroupAdminUser(sock, remoteJid, Array.from(senderCandidates))
+      : isOwner;
+    const blockedBySecurity = await gcSecurity.enforceGuards({
+      sock,
+      msg,
+      remoteJid,
+      senderJid,
+      senderNumber,
+      text,
+      isAdminOrOwner: isAdminForGuard,
+      sessionPhone,
+      onLog,
+    });
+    if (blockedBySecurity) return;
+  }
 
   // Anti-link guard in groups — deletes offending link messages from non-admins
   if (settings.antilink && isGroupChat && !isOwner && LINK_REGEX.test(text)) {
@@ -4320,6 +4347,311 @@ export async function handleWhatsAppMessage(params: {
           contacts: [{ vcard }],
         },
       },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  // --- LIVE .gcsecurity / .gcsec / .security (Defensive Group Protection & Moderation) ---
+  if (cmd === 'gcsecurity' || cmd === 'gcsec' || cmd === 'security') {
+    if (!isGroupChat) {
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: `🛡️ *${settings.botName} GC SECURITY*\n\nCommand hii inatumika ndani ya *group* tu.\nTumia *${prefix}gcsecurity* kwenye group kulinda dhidi ya spam, links, na kufuatilia warnings & logs.`,
+          contextInfo,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    const sub = (args[0] || 'status').toLowerCase();
+    const quotedCtx = getQuotedContext(msg);
+    const mentionedJid = quotedCtx?.mentionedJid?.[0] || null;
+    const quotedParticipant = quotedCtx?.participant || null;
+
+    const resolveTargetUser = async (
+      rawArg?: string
+    ): Promise<{ jid: string; num: string } | null> => {
+      const candidateJid = mentionedJid || quotedParticipant;
+      if (candidateJid) {
+        const resolved = (await resolveLidToPnJid(sock, candidateJid)) || candidateJid;
+        const num = resolved.split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (num) return { jid: resolved.includes('@') ? resolved : `${num}@s.whatsapp.net`, num };
+      }
+      if (rawArg) {
+        const digits = rawArg.replace(/\D/g, '');
+        if (digits.length >= 7 && digits.length <= 15) {
+          return { jid: `${digits}@s.whatsapp.net`, num: digits };
+        }
+      }
+      return null;
+    };
+
+    if (sub === 'status' || sub === 'dashboard' || sub === 'info') {
+      await sock.sendMessage(
+        remoteJid,
+        { text: gcSecurity.buildStatusCard(remoteJid, settings.botName, prefix), contextInfo },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'warnings' || sub === 'warns') {
+      const cfg = gcSecurity.getConfig(remoteJid);
+      const target = await resolveTargetUser(args[1]);
+      if (target) {
+        const rec = cfg.warnings[target.num];
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: rec
+              ? `⚠️ *WARNINGS — @${target.num}*\n• Count: *${rec.count}/${cfg.maxWarnings}*\n• Last Reason: _${rec.lastReason}_`
+              : `✅ @${target.num} has *0/${cfg.maxWarnings}* warnings.`,
+            mentions: [target.jid],
+            contextInfo,
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+      const entries = Object.entries(cfg.warnings).sort((a, b) => b[1].count - a[1].count);
+      if (entries.length === 0) {
+        await sock.sendMessage(
+          remoteJid,
+          { text: `✅ No active warnings in this group. _(Max: ${cfg.maxWarnings})_`, contextInfo },
+          { quoted: msg }
+        );
+        return;
+      }
+      const lines = entries.slice(0, 20).map(
+        ([num, rec], i) => `${i + 1}. @${num} — *${rec.count}/${cfg.maxWarnings}* _(${rec.lastReason})_`
+      );
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: `⚠️ *GROUP WARNINGS (${entries.length})*\n\n${lines.join('\n')}\n\n_Clear: *${prefix}gcsecurity resetwarn @user|all*_`,
+          mentions: entries.slice(0, 20).map(([num]) => `${num}@s.whatsapp.net`),
+          contextInfo,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'logs' || sub === 'log') {
+      const cfg = gcSecurity.getConfig(remoteJid);
+      if (cfg.logs.length === 0) {
+        await sock.sendMessage(
+          remoteJid,
+          { text: `📋 No moderation logs recorded in this group yet.`, contextInfo },
+          { quoted: msg }
+        );
+        return;
+      }
+      const rows = cfg.logs.slice(0, 12).map((entry) => {
+        const timeStr = new Date(entry.ts).toLocaleTimeString('en-GB', {
+          timeZone: 'Africa/Dar_es_Salaam',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        return `• [${timeStr}] *${entry.action}* (${entry.user}): ${entry.detail}`;
+      });
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: `📋 *MODERATION LOGS (Last ${rows.length})*\n\n${rows.join('\n')}`,
+          contextInfo,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    // All mutating subcommands require Group Admin or Bot Owner
+    const canManage = isOwner || (await isGroupAdminUser(sock, remoteJid, Array.from(senderCandidates)));
+    if (!canManage) {
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: `🚫 Admin or Owner permission required to change *${prefix}gcsecurity* settings.`,
+          contextInfo,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'on' || sub === 'off') {
+      gcSecurity.setConfigFlag(remoteJid, senderNumber, { enabled: sub === 'on' });
+      onLog(`[${sessionPhone}] GC Security turned ${sub.toUpperCase()} in ${remoteJid} by +${senderNumber}`);
+      await sock.sendMessage(
+        remoteJid,
+        { text: gcSecurity.buildStatusCard(remoteJid, settings.botName, prefix), contextInfo },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    const flagMap: Record<string, 'antispam' | 'antilink' | 'alerts' | 'autokick'> = {
+      antispam: 'antispam',
+      spam: 'antispam',
+      links: 'antilink',
+      link: 'antilink',
+      antilink: 'antilink',
+      alerts: 'alerts',
+      alert: 'alerts',
+      autokick: 'autokick',
+      kick: 'autokick',
+    };
+    if (sub in flagMap) {
+      const key = flagMap[sub];
+      const current = gcSecurity.getConfig(remoteJid)[key];
+      const argVal = (args[1] || '').toLowerCase();
+      const nextVal = argVal === 'on' ? true : argVal === 'off' ? false : !current;
+      gcSecurity.setConfigFlag(remoteJid, senderNumber, { [key]: nextVal });
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: `🛡️ *GC SECURITY*\n• *${key}* is now *${nextVal ? 'ON ✅' : 'OFF ⚪'}*.\n\nUse *${prefix}gcsecurity* to view the full dashboard.`,
+          contextInfo,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'maxwarn' || sub === 'maxwarnings') {
+      const val = Number.parseInt(args[1] || '', 10);
+      if (!Number.isFinite(val) || val < 1 || val > 10) {
+        await sock.sendMessage(
+          remoteJid,
+          { text: `⚠️ Usage: *${prefix}gcsecurity maxwarn <1-10>*`, contextInfo },
+          { quoted: msg }
+        );
+        return;
+      }
+      gcSecurity.setConfigFlag(remoteJid, senderNumber, { maxWarnings: val });
+      await sock.sendMessage(
+        remoteJid,
+        { text: `✅ Max warnings set to *${val}*.`, contextInfo },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'flood' || sub === 'floodlimit') {
+      const val = Number.parseInt(args[1] || '', 10);
+      if (!Number.isFinite(val) || val < 3 || val > 20) {
+        await sock.sendMessage(
+          remoteJid,
+          { text: `⚠️ Usage: *${prefix}gcsecurity flood <3-20>* _(max msgs per 10s)_`, contextInfo },
+          { quoted: msg }
+        );
+        return;
+      }
+      gcSecurity.setConfigFlag(remoteJid, senderNumber, { floodLimit: val });
+      await sock.sendMessage(
+        remoteJid,
+        { text: `✅ Anti-spam flood limit set to *${val} msgs/10s*.`, contextInfo },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'warn') {
+      const target = await resolveTargetUser(args[1]);
+      if (!target) {
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: `⚠️ Usage: *${prefix}gcsecurity warn @user [reason]* _(or reply to a user's message)_`,
+            contextInfo,
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+      const skipArg =
+        args[1] && (args[1].startsWith('@') || args[1].replace(/\D/g, '') === target.num) ? 2 : 1;
+      const reason = args.slice(skipArg).join(' ').trim() || 'Manual admin warning';
+      const warnRes = gcSecurity.addWarning(remoteJid, target.num, reason);
+      let kicked = false;
+      if (warnRes.shouldKick) {
+        try {
+          await sock.groupParticipantsUpdate(remoteJid, [target.jid], 'remove');
+          kicked = true;
+          gcSecurity.recordKick(remoteJid, target.num, `Auto-kick after ${warnRes.count}/${warnRes.max} warnings`);
+        } catch {
+          kicked = false;
+        }
+      }
+      onLog(`[${sessionPhone}] GC Security WARN -> +${target.num} (${warnRes.count}/${warnRes.max}) in ${remoteJid}`);
+      const statusNote = warnRes.shouldKick
+        ? kicked
+          ? `\n🚨 *ADMIN ALERT:* Reached max warnings — removed from group.`
+          : `\n🚨 *ADMIN ALERT:* Reached max warnings. _(Make bot admin to auto-remove.)_`
+        : '';
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: `⚠️ *USER WARNED*\n• User: @${target.num}\n• Warning: *${warnRes.count}/${warnRes.max}*\n• Reason: _${reason}_${statusNote}`,
+          mentions: [target.jid],
+          contextInfo,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'resetwarn' || sub === 'clearwarn') {
+      if ((args[1] || '').toLowerCase() === 'all') {
+        gcSecurity.resetWarning(remoteJid, 'all');
+        await sock.sendMessage(
+          remoteJid,
+          { text: `✅ Cleared all warnings in this group.`, contextInfo },
+          { quoted: msg }
+        );
+        return;
+      }
+      const target = await resolveTargetUser(args[1]);
+      if (!target) {
+        await sock.sendMessage(
+          remoteJid,
+          { text: `⚠️ Usage: *${prefix}gcsecurity resetwarn @user* or *${prefix}gcsecurity resetwarn all*`, contextInfo },
+          { quoted: msg }
+        );
+        return;
+      }
+      const cleared = gcSecurity.resetWarning(remoteJid, target.num);
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: cleared
+            ? `✅ Warnings cleared for @${target.num}.`
+            : `ℹ️ @${target.num} had no active warnings.`,
+          mentions: [target.jid],
+          contextInfo,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (sub === 'reset') {
+      gcSecurity.resetGroup(remoteJid, senderNumber);
+      await sock.sendMessage(
+        remoteJid,
+        { text: `🔄 Group security settings, stats, warnings, and logs have been reset.`, contextInfo },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    await sock.sendMessage(
+      remoteJid,
+      { text: gcSecurity.buildStatusCard(remoteJid, settings.botName, prefix), contextInfo },
       { quoted: msg }
     );
     return;
