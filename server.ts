@@ -291,7 +291,15 @@ async function startServer() {
         getActiveSessions: () => botManager.getActiveSessionsList(),
       });
 
-      res.json({ command: `${prefix}${cmd}`, reply });
+      const serializedReply = reply.imageBuffer
+        ? {
+            ...reply,
+            imageUrl: reply.imageUrl || `data:image/jpeg;base64,${reply.imageBuffer.toString('base64')}`,
+            imageBuffer: undefined,
+          }
+        : reply;
+
+      res.json({ command: `${prefix}${cmd}`, reply: serializedReply });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Command simulation error.';
       res.status(500).json({ error: message });

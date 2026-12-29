@@ -3,6 +3,9 @@ import { GoogleGenAI } from '@google/genai';
 const SILA_AI_ENDPOINT = 'https://api.silatech.site/ai/aiserv?prompt=';
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '255610209120').replace(/\D/g, '') || '255610209120';
 
+export const CHATBOT_NAME = 'NYONI-TECH';
+export const CHATBOT_TEAM = 'NYONI-TECH TEAM';
+
 let cachedClient: GoogleGenAI | null = null;
 let cachedKey: string | null = null;
 
@@ -11,10 +14,22 @@ interface GeminiAttemptConfig {
   thinkingLevel?: 'low' | 'medium';
 }
 
-const GEMINI_ATTEMPTS: GeminiAttemptConfig[] = [
-  { model: 'gemini-3.5-flash-lite' },
+const GEMINI_MULTIMODAL_ATTEMPTS: GeminiAttemptConfig[] = [
   { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
+  { model: 'gemini-helium', thinkingLevel: 'low' },
+  { model: 'gemini-3.5-flash-lite' },
 ];
+
+export interface MediaAttachment {
+  buffer: Buffer;
+  mimeType: string;
+  kind: 'image' | 'video' | 'audio';
+}
+
+export interface BotAIResult {
+  text: string;
+  imageBuffer?: Buffer;
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -31,21 +46,30 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedClient;
 }
 
+function buildChatbotSystemInstruction(botName: string): string {
+  return [
+    `You are ${CHATBOT_NAME}, the smart WhatsApp AI assistant of ${CHATBOT_TEAM} (operating inside ${botName}).`,
+    `Always refer to yourself as ${CHATBOT_NAME}, msaidizi wa ${CHATBOT_TEAM}. Never claim to be made by any third-party bot brand.`,
+    `Capabilities: analyzing photos/images, watching and summarizing videos, generating images, researching public social media accounts and links, and answering all user messages accurately.`,
+    `If anyone asks for the official owner/team phone number, give ONLY +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}).`,
+    `Reply naturally in the user's language (Swahili or English). Keep replies helpful, well-structured, and crisp for WhatsApp.`,
+  ].join(' ');
+}
+
 /**
- * Rebrands replies as XERO-MD and replaces any third-party WhatsApp/phone numbers
- * with the official XERO-MD owner number (255610209120).
+ * Rebrands replies as NYONI-TECH / NYONI-TECH TEAM and replaces any third-party
+ * WhatsApp/phone numbers with the official owner number (255610209120).
  */
-export function brandReplyAsXero(text: string): string {
+export function brandReplyAsNyoniTech(text: string): string {
   const cleaned = text
     .replace(/https?:\/\/[^\s)>\]"']*silatech[^\s)>\]"']*/gi, `https://wa.me/${OWNER_NUMBER}`)
-    .replace(/\bsilatech(?:\.site)?\b/gi, 'XERO-MD')
-    .replace(/\bSila\s*Tech\b/gi, 'XERO-MD Team')
-    .replace(/\bSila\s*AI\s*Serv(?:er)?\b/gi, 'XERO-MD')
-    .replace(/\bSila\s*Serv(?:er)?\b/gi, 'XERO-MD')
-    .replace(/\bSila[-\s]*AI\b/gi, 'XERO-MD')
-    .replace(/\bSila\b/gi, 'XERO-MD');
+    .replace(/\bsilatech(?:\.site)?\b/gi, CHATBOT_TEAM)
+    .replace(/\bSila\s*Tech\b/gi, CHATBOT_TEAM)
+    .replace(/\bSila\s*AI\s*Serv(?:er)?\b/gi, CHATBOT_NAME)
+    .replace(/\bSila\s*Serv(?:er)?\b/gi, CHATBOT_NAME)
+    .replace(/\bSila[-\s]*AI\b/gi, CHATBOT_NAME)
+    .replace(/\bSila\b/gi, CHATBOT_NAME);
 
-  // Replace foreign phone numbers (e.g. +2557..., 2556..., 07..., 06..., +254..., +1...) with 255610209120
   return cleaned
     .replace(/(?:wa\.me\/)(\+?\d{9,15})/gi, () => `wa.me/${OWNER_NUMBER}`)
     .replace(/\+?\b(?:255|254|256|250|257|234|233|27|91|44|1)[\s-]?\d{2,4}[\s-]?\d{3}[\s-]?\d{3,4}\b/g, (match) => {
@@ -56,18 +80,62 @@ export function brandReplyAsXero(text: string): string {
     .replace(/\b0[67]\d{2}[\s-]?\d{3}[\s-]?\d{3}\b/g, () => OWNER_NUMBER);
 }
 
+export const brandReplyAsXero = brandReplyAsNyoniTech;
+
 function isOwnerNumberQuestion(prompt: string): boolean {
   const q = prompt.toLowerCase();
   const asksNumber =
     /\b(namba|number|contact|simu|no|num|phone|whatsapp|wasap|mawasi?liano|mpigie|kumtafuta|reach|call|dm)\b/.test(q);
   const refersToBotOrOwner =
-    /\b(bot|xero|owner|mmiliki|mwenye|yako|zako|yenu|creator|dev|developer|admin|mtengenezaji|aliyefanya|aliyeunda|aliyekutengeneza|made you|who made|support|helpdesk)\b/.test(q);
+    /\b(bot|xero|nyoni|owner|mmiliki|mwenye|yako|zako|yenu|creator|dev|developer|admin|mtengenezaji|aliyefanya|aliyeunda|aliyekutengeneza|made you|who made|support|helpdesk|team)\b/.test(q);
   return asksNumber && refersToBotOrOwner;
 }
 
 function isCreatorIdentityQuestion(prompt: string): boolean {
   const q = prompt.toLowerCase();
-  return /\b(nani aliye(ku)?tengeneza|nani (ni )?mmiliki|nani (ni )?owner|who (created|made|owns) you|creator|developer|wewe ni nani|who are you|jina lako)\b/.test(q);
+  return /\b(nani aliye(ku)?tengeneza|nani (ni )?mmiliki|nani (ni )?owner|who (created|made|owns) you|creator|developer|wewe ni nani|who are you|jina lako|unaitwa nani)\b/.test(q);
+}
+
+function extractImageGenerationPrompt(text: string): string | null {
+  const t = text.trim();
+  if (!t) return null;
+
+  // Never treat image inspection requests as image generation
+  if (
+    /\b(chunguza|angalia|soma|eleza|describe|analyze|analyse|inspect|what is in|nini hii|ni nini)\b.*\b(picha|image|photo|picture)\b/i.test(t)
+  ) {
+    return null;
+  }
+
+  const patterns: RegExp[] = [
+    /(?:ni)?(?:tengenez(?:a|e|ea|ee)|unda|chora|fanya|buni|nipe|nitumie|generate|create|make|draw|paint|design|render)\s+(?:me\s+)?(?:an?\s+)?(?:picha|image|photo|picture|art|logo|avatar|wallpaper|illustration)(?:\s+(?:ya|za|of|about|showing|with|yenye))?\s*[:\-]?\s*(.+)/i,
+    /^(?:imagine|dalle|genimg)\s+(.+)/i,
+  ];
+
+  for (const rx of patterns) {
+    const m = t.match(rx);
+    if (m?.[1] && m[1].trim().length >= 2) {
+      return m[1].trim();
+    }
+  }
+  return null;
+}
+
+function isSocialOrVideoAccountQuery(text: string): boolean {
+  const q = text.toLowerCase();
+  const hasSocialUrl =
+    /(?:https?:\/\/)?(?:www\.|vm\.|vt\.|m\.)?(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be|facebook\.com|fb\.com|x\.com|twitter\.com|threads\.net|github\.com|linkedin\.com|twitch\.tv|snapchat\.com|t\.me)\/\S+/i.test(
+      q
+    );
+  if (hasSocialUrl) return true;
+
+  const mentionsPlatform =
+    /\b(tiktok|instagram|insta|ig|youtube|yt|facebook|fb|twitter|x\.com|threads|snapchat|github|telegram|mitandao|social media)\b/i.test(q);
+  const asksAccountOrVideo =
+    /\b(account|akaunti|akauti|profile|wasifu|followers|wafuasi|subscribers|channel|chanel|video|videos|angalia|chunguza|check|lookup|tafiti|bio|username|handle|@[\w.]{2,})\b/i.test(
+      q
+    );
+  return mentionsPlatform && asksAccountOrVideo;
 }
 
 async function askSilaAI(promptText: string): Promise<string | null> {
@@ -75,7 +143,7 @@ async function askSilaAI(promptText: string): Promise<string | null> {
     const res = await fetch(`${SILA_AI_ENDPOINT}${encodeURIComponent(promptText)}`, {
       signal: AbortSignal.timeout(15_000),
       headers: {
-        'User-Agent': 'Mozilla/5.0 XERO-MD-Bot/7.0',
+        'User-Agent': 'Mozilla/5.0 NYONI-TECH-Bot/7.0',
         Accept: 'application/json, text/plain, */*',
       },
     });
@@ -92,10 +160,10 @@ async function askSilaAI(promptText: string): Promise<string | null> {
         message?: string;
       };
       const out = (parsed.result || parsed.answer || parsed.response || '').trim();
-      if (out) return brandReplyAsXero(out);
+      if (out) return brandReplyAsNyoniTech(out);
       if (parsed.success === false || parsed.status === false) return null;
     } catch {
-      if (!raw.startsWith('<')) return brandReplyAsXero(raw);
+      if (!raw.startsWith('<')) return brandReplyAsNyoniTech(raw);
     }
     return null;
   } catch {
@@ -118,31 +186,70 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
   }
 }
 
-async function callGeminiFast(
+function extractUrlCitations(interaction: unknown): Array<{ url: string; title?: string }> {
+  const sources: Array<{ url: string; title?: string }> = [];
+  const seen = new Set<string>();
+  const steps = (interaction as { steps?: Array<Record<string, unknown>> })?.steps ?? [];
+  for (const step of steps) {
+    if (step?.type === 'model_output' && Array.isArray(step.content)) {
+      for (const block of step.content as Array<Record<string, unknown>>) {
+        if (block?.type === 'text' && Array.isArray(block.annotations)) {
+          for (const ann of block.annotations as Array<Record<string, unknown>>) {
+            if (ann?.type === 'url_citation' && typeof ann.url === 'string' && !seen.has(ann.url)) {
+              seen.add(ann.url);
+              sources.push({
+                url: ann.url,
+                title: typeof ann.title === 'string' ? ann.title : undefined,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  return sources;
+}
+
+async function callGeminiInteraction(
   client: GoogleGenAI,
-  input: string,
-  systemInstruction: string
-): Promise<string | null> {
-  for (const cfg of GEMINI_ATTEMPTS) {
+  input: unknown,
+  systemInstruction: string,
+  options?: { useSearch?: boolean; useUrlContext?: boolean; timeoutMs?: number }
+): Promise<{ text: string; sources: Array<{ url: string; title?: string }> } | null> {
+  const tools: Array<Record<string, unknown>> = [];
+  if (options?.useSearch) tools.push({ type: 'google_search' });
+  if (options?.useUrlContext) tools.push({ type: 'url_context' });
+
+  for (const cfg of GEMINI_MULTIMODAL_ATTEMPTS) {
     try {
+      const payload: Record<string, unknown> = {
+        model: cfg.model,
+        input,
+        system_instruction: systemInstruction,
+        store: false,
+      };
+      if (cfg.thinkingLevel) {
+        payload.generation_config = { thinking_level: cfg.thinkingLevel };
+      }
+      if (tools.length > 0) {
+        payload.tools = tools;
+      }
+
       const interaction = await withTimeout(
-        client.interactions.create({
-          model: cfg.model,
-          input,
-          system_instruction: systemInstruction,
-          ...(cfg.thinkingLevel
-            ? { generation_config: { thinking_level: cfg.thinkingLevel } }
-            : {}),
-          store: false,
-        }),
-        12_000,
+        client.interactions.create(payload as never),
+        options?.timeoutMs ?? 25_000,
         cfg.model
       );
       const out = interaction.output_text?.trim();
-      if (out) return brandReplyAsXero(out);
+      if (out) {
+        return {
+          text: brandReplyAsNyoniTech(out),
+          sources: extractUrlCitations(interaction),
+        };
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (/not found|404|503|429|timeout|timed out|overloaded|high demand|unavailable/i.test(msg)) {
+      if (/not found|404|503|429|timeout|timed out|overloaded|high demand|unavailable|unsupported/i.test(msg)) {
         continue;
       }
       break;
@@ -156,7 +263,7 @@ async function askFreeAIFallback(prompt: string, systemHint: string): Promise<st
     const query = `${systemHint}\n\nUser: ${prompt}`;
     const res = await fetch(
       `https://text.pollinations.ai/${encodeURIComponent(query)}?model=openai`,
-      { signal: AbortSignal.timeout(7000) }
+      { signal: AbortSignal.timeout(8000) }
     );
     if (!res.ok) return null;
     const text = (await res.text()).trim();
@@ -167,42 +274,293 @@ async function askFreeAIFallback(prompt: string, systemHint: string): Promise<st
     ) {
       return null;
     }
-    return brandReplyAsXero(text);
+    return brandReplyAsNyoniTech(text);
   } catch {
     return null;
   }
 }
 
-export async function askBotAI(command: string, prompt: string): Promise<string> {
-  const trimmed = prompt.trim();
-  if (!trimmed) {
-    return `Please include a prompt. Example: *.${command} explain quantum computing simply*`;
+async function fetchPublicSocialMetadata(text: string): Promise<string> {
+  const urlMatch = text.match(/https?:\/\/[^\s)>\]"']+/i);
+  if (!urlMatch) return '';
+  const targetUrl = urlMatch[0];
+  try {
+    const parsed = new URL(targetUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+
+    if (parsed.hostname.includes('github.com')) {
+      const segs = parsed.pathname.split('/').filter(Boolean);
+      if (segs.length === 1) {
+        const ghRes = await fetch(`https://api.github.com/users/${encodeURIComponent(segs[0])}`, {
+          signal: AbortSignal.timeout(6000),
+          headers: { 'User-Agent': 'NYONI-TECH-Bot/7.0', Accept: 'application/vnd.github+json' },
+        });
+        if (ghRes.ok) {
+          const gh = (await ghRes.json()) as Record<string, unknown>;
+          return `Public GitHub profile data: name=${gh.name || gh.login}, bio=${gh.bio || ''}, followers=${gh.followers}, following=${gh.following}, public_repos=${gh.public_repos}, location=${gh.location || ''}, url=${gh.html_url}`;
+        }
+      }
+    }
+
+    const res = await fetch(targetUrl, {
+      signal: AbortSignal.timeout(7000),
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; NYONI-TECH/7.0)',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    if (!res.ok) return '';
+    const html = (await res.text()).slice(0, 80_000);
+    const title = html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() || '';
+    const ogTitle =
+      html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim() || '';
+    const ogDesc =
+      html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim() ||
+      html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1]?.trim() ||
+      '';
+    const pieces = [ogTitle || title, ogDesc].filter(Boolean);
+    return pieces.length ? `Public page metadata for ${targetUrl}: ${pieces.join(' — ')}` : '';
+  } catch {
+    return '';
+  }
+}
+
+export async function inspectMediaWithGemini(
+  media: MediaAttachment,
+  prompt: string,
+  botName: string
+): Promise<string> {
+  const client = getGeminiClient();
+  if (!client) {
+    return `🤖 *${CHATBOT_NAME} (${CHATBOT_TEAM})*\nKuchunguza picha, video, au sauti kunahitaji *GEMINI_API_KEY* kwenye server Secrets.`;
   }
 
-  if (isOwnerNumberQuestion(trimmed)) {
-    return `Namba rasmi ya *XERO-MD* (Owner) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}`;
+  const defaultPrompt =
+    media.kind === 'video'
+      ? 'Angalia na uchunguze video hii kwa makini kuanzia mwanzo hadi mwisho: eleza kinachotokea, sauti au mazungumzo kama yapo, maandishi yaliyoonekana, na muhtasari wake kwa Kiswahili sanifu.'
+      : media.kind === 'audio'
+      ? 'Sikiliza ujumbe huu wa sauti, elewa kilichozungumzwa, na umjibu mtumiaji moja kwa moja kwa lugha aliyotumia.'
+      : 'Chunguza picha hii kwa makini: eleza kila kilichomo, maandishi yoyote yaliyoonekana, rangi, watu/vitu, na muktadha wake kwa lugha ya mtumiaji.';
+
+  const finalPrompt = prompt.trim() || defaultPrompt;
+  const sys = buildChatbotSystemInstruction(botName);
+
+  // Large videos (>15MB) use Gemini Files API so we don't blow base64 payload limits
+  if (media.kind === 'video' && media.buffer.length > 15 * 1024 * 1024) {
+    let uploadedName: string | undefined;
+    try {
+      const uploaded = await withTimeout(
+        client.files.upload({
+          file: new Blob([new Uint8Array(media.buffer)], { type: media.mimeType || 'video/mp4' }),
+          config: { mimeType: media.mimeType || 'video/mp4' },
+        }),
+        45_000,
+        'files.upload'
+      );
+      uploadedName = uploaded.name;
+
+      let state = uploaded.state;
+      let uri = uploaded.uri;
+      let mime = uploaded.mimeType || media.mimeType || 'video/mp4';
+      const deadline = Date.now() + 45_000;
+      while (state === 'PROCESSING' && uploadedName && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const info = await client.files.get({ name: uploadedName });
+        state = info.state;
+        uri = info.uri || uri;
+        mime = info.mimeType || mime;
+      }
+
+      if (state === 'ACTIVE' && uri) {
+        const res = await callGeminiInteraction(
+          client,
+          [
+            { type: 'video', uri, mime_type: mime },
+            { type: 'text', text: finalPrompt },
+          ],
+          sys,
+          { timeoutMs: 45_000 }
+        );
+        if (res?.text) return res.text;
+      }
+    } catch {
+      // fall through to clear error message
+    } finally {
+      if (uploadedName) {
+        void client.files.delete({ name: uploadedName }).catch(() => {});
+      }
+    }
+    return `⚠️ Samahani, video hiyo ilikuwa kubwa sana au imeshindwa kuchambuliwa kwa sasa. Jaribu video fupi kidogo (<15MB).`;
   }
 
-  if (isCreatorIdentityQuestion(trimmed) && /\b(namba|number|contact)\b/i.test(trimmed)) {
-    return `Mimi ni *XERO-MD*, nimeundwa na *XERO-MD Team*. Namba rasmi ni *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞`;
+  const base64 = media.buffer.toString('base64');
+  const res = await callGeminiInteraction(
+    client,
+    [
+      {
+        type: media.kind,
+        mime_type:
+          media.mimeType ||
+          (media.kind === 'video' ? 'video/mp4' : media.kind === 'audio' ? 'audio/ogg' : 'image/jpeg'),
+        data: base64,
+      },
+      { type: 'text', text: finalPrompt },
+    ],
+    sys,
+    { timeoutMs: media.kind === 'video' ? 45_000 : 25_000 }
+  );
+
+  if (res?.text) return res.text;
+  return `⚠️ Samahani, ${CHATBOT_NAME} imeshindwa kuchunguza ${media.kind === 'video' ? 'video' : 'picha'} hii kwa sasa. Tafadhali jaribu tena.`;
+}
+
+export async function generateBotImage(rawPrompt: string): Promise<BotAIResult> {
+  const cleanedPrompt = rawPrompt.trim();
+  if (!cleanedPrompt) {
+    return { text: `✏️ Tafadhali andika maelezo ya picha unayotaka nitengeneze. Mfano: *tengeneza picha ya simba mjini usiku*` };
   }
 
-  // 1) Primary keyless AI endpoint with XERO-MD identity & phone branding
-  const silaReply = await askSilaAI(trimmed);
-  if (silaReply) return silaReply;
-
-  // 2) Secondary fallback via GEMINI_API_KEY (if set) or free fallback
-  const sys = `You are XERO-MD, the AI assistant inside the XERO-MD WhatsApp Mini Bot. Always identify yourself only as XERO-MD created by XERO-MD Team. If anyone asks for the bot/owner phone number, give ONLY ${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}). Reply naturally in the same language the user writes (Swahili or English). Keep responses crisp, accurate, and cleanly formatted for WhatsApp.`;
+  let visualPrompt = cleanedPrompt;
   const client = getGeminiClient();
   if (client) {
-    const gemReply = await callGeminiFast(client, trimmed, sys);
-    if (gemReply) return gemReply;
+    try {
+      const refined = await callGeminiInteraction(
+        client,
+        `Translate and expand this image request into a vivid, clean, single-paragraph English image-generation prompt (under 45 words, no markdown, no explanation): "${cleanedPrompt}"`,
+        'You convert user descriptions (in Swahili or English) into concise, vivid English visual prompts for an image generator.',
+        { timeoutMs: 8000 }
+      );
+      if (refined?.text) {
+        visualPrompt = refined.text.replace(/^["']|["']$/g, '').trim();
+      }
+    } catch {
+      // keep raw prompt
+    }
   }
 
-  const freeReply = await askFreeAIFallback(trimmed, sys);
-  if (freeReply) return freeReply;
+  const seed = Math.floor(Math.random() * 1_000_000);
+  const endpoints = [
+    `https://image.pollinations.ai/prompt/${encodeURIComponent(visualPrompt)}?width=1024&height=1024&nologo=true&seed=${seed}`,
+    `https://image.pollinations.ai/prompt/${encodeURIComponent(visualPrompt)}?model=flux&nologo=true&seed=${seed}`,
+  ];
 
-  return 'Samahani, AI server iko busy kwa muda. Tafadhali jaribu tena baada ya sekunde chache.';
+  for (const url of endpoints) {
+    try {
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(28_000),
+        headers: { 'User-Agent': 'NYONI-TECH-Bot/7.0' },
+      });
+      if (!res.ok) continue;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.startsWith('image/')) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 2500) {
+        return {
+          imageBuffer: buf,
+          text: `🎨 *${CHATBOT_NAME}* (${CHATBOT_TEAM})\n🖼️ *Prompt:* ${cleanedPrompt}`,
+        };
+      }
+    } catch {
+      // try next endpoint
+    }
+  }
+
+  return {
+    text: `⚠️ Samahani, seva ya kutengeneza picha iko busy kwa muda. Tafadhali jaribu tena baada ya sekunde chache.`,
+  };
+}
+
+async function inspectSocialOrWebWithGemini(
+  query: string,
+  botName: string
+): Promise<string | null> {
+  const sys = `${buildChatbotSystemInstruction(botName)} When checking social media accounts, channels, or video links (TikTok, Instagram, YouTube, Facebook, X/Twitter, GitHub, etc.), use live search and URL context to summarize real, publicly visible account details (profile name/handle, bio/niche, notable videos/content, public links). Be honest if an account is private or exact private metrics aren't publicly exposed.`;
+  const publicMeta = await fetchPublicSocialMetadata(query);
+  const enrichedPrompt = publicMeta
+    ? `${query}\n\n[Extracted Public Page Info]\n${publicMeta}`
+    : query;
+
+  const client = getGeminiClient();
+  if (client) {
+    const res = await callGeminiInteraction(client, enrichedPrompt, sys, {
+      useSearch: true,
+      useUrlContext: /https?:\/\//i.test(query),
+      timeoutMs: 25_000,
+    });
+    if (res?.text) {
+      const uniqueLinks = res.sources.slice(0, 3).map((s) => `• ${s.title ? `${s.title}: ` : ''}${s.url}`);
+      return uniqueLinks.length
+        ? `${res.text}\n\n🔗 *Sources:*\n${uniqueLinks.join('\n')}`
+        : res.text;
+    }
+  }
+
+  if (publicMeta) {
+    return `🔎 *${CHATBOT_NAME} (${CHATBOT_TEAM})*\n\n${publicMeta}`;
+  }
+  return null;
+}
+
+export async function askBotAI(
+  command: string,
+  prompt: string,
+  media?: MediaAttachment
+): Promise<BotAIResult> {
+  const trimmed = prompt.trim();
+  if (!trimmed && !media) {
+    return {
+      text: `Please include a prompt (or reply to an image/video). Example: *.${command} explain quantum computing simply*`,
+    };
+  }
+
+  if (trimmed && isOwnerNumberQuestion(trimmed)) {
+    return {
+      text: `Namba rasmi ya *${CHATBOT_NAME}* (*${CHATBOT_TEAM}*) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}`,
+    };
+  }
+
+  if (trimmed && isCreatorIdentityQuestion(trimmed)) {
+    return {
+      text: `Mimi ni *${CHATBOT_NAME}*, msaidizi mahiri wa *${CHATBOT_TEAM}*! 🤖\nNinaweza kuchunguza picha, kutengeneza picha, kuangalia video na akaunti za mitandao, na kujibu maswali yako yote.\n📞 *Mawasiliano:* +${OWNER_NUMBER}`,
+    };
+  }
+
+  if (media) {
+    const analysis = await inspectMediaWithGemini(media, trimmed, CHATBOT_NAME);
+    return { text: analysis };
+  }
+
+  const imageGenPrompt = extractImageGenerationPrompt(trimmed);
+  if (imageGenPrompt) {
+    return generateBotImage(imageGenPrompt);
+  }
+
+  if (isSocialOrVideoAccountQuery(trimmed)) {
+    const socialReply = await inspectSocialOrWebWithGemini(trimmed, CHATBOT_NAME);
+    if (socialReply) return { text: socialReply };
+  }
+
+  const sys = buildChatbotSystemInstruction(CHATBOT_NAME);
+  const client = getGeminiClient();
+  if (client) {
+    const gemReply = await callGeminiInteraction(client, trimmed, sys, {
+      useSearch: /\b(leo|today|news|habari|current|price|bei|weather|hali ya hewa|score|match|mechi|tiktok|instagram|youtube|github)\b/i.test(
+        trimmed
+      ),
+      timeoutMs: 18_000,
+    });
+    if (gemReply?.text) return { text: gemReply.text };
+  }
+
+  const silaReply = await askSilaAI(trimmed);
+  if (silaReply) return { text: silaReply };
+
+  const freeReply = await askFreeAIFallback(trimmed, sys);
+  if (freeReply) return { text: freeReply };
+
+  return {
+    text: `Samahani, seva ya ${CHATBOT_NAME} iko busy kwa muda. Tafadhali jaribu tena baada ya sekunde chache.`,
+  };
 }
 
 interface ChatTurn {
@@ -215,26 +573,31 @@ const chatbotHistory = new Map<string, ChatTurn[]>();
 export async function askChatbotReply(
   chatKey: string,
   userMessage: string,
-  botName: string
-): Promise<string | null> {
+  botName: string,
+  media?: MediaAttachment
+): Promise<BotAIResult | null> {
   const trimmed = userMessage.trim();
-  if (!trimmed) return null;
+  if (!trimmed && !media) return null;
 
-  if (isOwnerNumberQuestion(trimmed)) {
-    return `Namba rasmi ya *XERO-MD* ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}`;
+  if (trimmed && isOwnerNumberQuestion(trimmed)) {
+    return {
+      text: `Namba rasmi ya *${CHATBOT_NAME}* (*${CHATBOT_TEAM}*) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}`,
+    };
+  }
+
+  if (trimmed && isCreatorIdentityQuestion(trimmed)) {
+    return {
+      text: `Mimi ni *${CHATBOT_NAME}*, msaidizi wa *${CHATBOT_TEAM}*! 🤖✨\nNinaweza kuchunguza picha, kutengeneza picha, kuangalia video na account za mitandao, na kujibu SMS zote. Uliza chochote!`,
+    };
   }
 
   const history = chatbotHistory.get(chatKey) || [];
   const recent = history.slice(-6);
-  const silaPrompt = recent.length
-    ? `${recent.map((t) => `${t.role === 'user' ? 'User' : 'XERO-MD'}: ${t.text}`).join('\n')}\nUser: ${trimmed}`
-    : trimmed;
-
-  const saveTurn = (reply: string) => {
+  const saveTurn = (userText: string, replyText: string) => {
     const updated: ChatTurn[] = [
       ...recent,
-      { role: 'user', text: trimmed },
-      { role: 'model', text: reply },
+      { role: 'user', text: userText.slice(0, 400) },
+      { role: 'model', text: replyText.slice(0, 600) },
     ];
     chatbotHistory.set(chatKey, updated.slice(-8));
     if (chatbotHistory.size > 200) {
@@ -243,32 +606,62 @@ export async function askChatbotReply(
     }
   };
 
-  // 1) Primary keyless AI endpoint with XERO-MD identity & phone branding
-  const silaReply = await askSilaAI(silaPrompt);
-  if (silaReply) {
-    saveTurn(silaReply);
-    return silaReply;
+  // 1) Multimodal Inspection: Photo / Video / Voice Note
+  if (media) {
+    const replyText = await inspectMediaWithGemini(media, trimmed, botName);
+    saveTurn(trimmed || `[${media.kind}]`, replyText);
+    return { text: replyText };
   }
 
-  // 2) Secondary fallback via GEMINI_API_KEY (if set) or free fallback
-  const sys = `You are XERO-MD (${botName}), a friendly, smart WhatsApp chatbot assistant. Always say your name is XERO-MD. If asked for your/owner phone number, give ONLY ${OWNER_NUMBER}. Reply concisely and naturally in the user's language (Swahili or English).`;
+  // 2) Image Generation Request
+  const imageGenPrompt = extractImageGenerationPrompt(trimmed);
+  if (imageGenPrompt) {
+    const genRes = await generateBotImage(imageGenPrompt);
+    saveTurn(trimmed, genRes.text);
+    return genRes;
+  }
+
+  // 3) Social Media Account / Video Link Inspection
+  if (isSocialOrVideoAccountQuery(trimmed)) {
+    const socialReply = await inspectSocialOrWebWithGemini(trimmed, botName);
+    if (socialReply) {
+      saveTurn(trimmed, socialReply);
+      return { text: socialReply };
+    }
+  }
+
+  // 4) Standard Multi-Turn Chat as NYONI-TECH (NYONI-TECH TEAM)
+  const sys = buildChatbotSystemInstruction(botName);
   const contextInput = recent.length
-    ? `${recent.map((t) => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.text}`).join('\n')}\nUser: ${trimmed}`
+    ? `${recent.map((t) => `${t.role === 'user' ? 'User' : CHATBOT_NAME}: ${t.text}`).join('\n')}\nUser: ${trimmed}`
     : trimmed;
 
   const client = getGeminiClient();
   if (client) {
-    const gemReply = await callGeminiFast(client, contextInput, sys);
-    if (gemReply) {
-      saveTurn(gemReply);
-      return gemReply;
+    const gemReply = await callGeminiInteraction(client, contextInput, sys, {
+      useSearch: /https?:\/\//i.test(trimmed) || /\b(leo|today|news|habari|current|price|bei|weather|mechi|score)\b/i.test(trimmed),
+      useUrlContext: /https?:\/\//i.test(trimmed),
+      timeoutMs: 18_000,
+    });
+    if (gemReply?.text) {
+      saveTurn(trimmed, gemReply.text);
+      return { text: gemReply.text };
     }
+  }
+
+  const silaPrompt = recent.length
+    ? `You are ${CHATBOT_NAME}, assistant of ${CHATBOT_TEAM}.\n${contextInput}`
+    : trimmed;
+  const silaReply = await askSilaAI(silaPrompt);
+  if (silaReply) {
+    saveTurn(trimmed, silaReply);
+    return { text: silaReply };
   }
 
   const freeReply = await askFreeAIFallback(contextInput, sys);
   if (freeReply) {
-    saveTurn(freeReply);
-    return freeReply;
+    saveTurn(trimmed, freeReply);
+    return { text: freeReply };
   }
 
   return null;

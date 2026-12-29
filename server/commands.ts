@@ -26,7 +26,13 @@ import {
   formatRuntime,
   toSmallCaps,
 } from '../shared/botData.ts';
-import { askBotAI, askChatbotReply } from './gemini.ts';
+import {
+  askBotAI,
+  askChatbotReply,
+  CHATBOT_NAME,
+  CHATBOT_TEAM,
+  type MediaAttachment,
+} from './gemini.ts';
 import {
   downloadFacebook,
   downloadInstagram,
@@ -1754,13 +1760,19 @@ export async function runCoreCommand(params: {
   if (AI_COMMAND_SET.has(cmd)) {
     if (!rawArgs) {
       return {
-        text: `*〔 ${settings.botName} AI · ${toSmallCaps(cmd)} 〕*\nAsk me anything!\nExample: *${p}${cmd} Write a Swahili caption for Instagram*`,
+        text: `*〔 ${CHATBOT_NAME} · ${CHATBOT_TEAM} 〕*\nUliza chochote, tuma/reply picha au video niichambue, nitafutie account ya mtandao, au andika *${p}${cmd} tengeneza picha ya ...*!`,
       };
     }
     try {
       const reply = await askBotAI(cmd, rawArgs);
+      if (reply.imageBuffer) {
+        return {
+          text: reply.text,
+          imageBuffer: reply.imageBuffer,
+        };
+      }
       return {
-        text: `*〔 ${settings.botName} AI · ${toSmallCaps(cmd)} 〕*\n\n${reply}`,
+        text: `*〔 ${CHATBOT_NAME} · ${toSmallCaps(cmd)} 〕*\n\n${reply.text}`,
       };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1794,7 +1806,7 @@ export async function runCoreCommand(params: {
         `*├✦ Goodbye:* ${settings.goodbye ? 'ON' : 'OFF'}`,
         `*├✦ Online:* ${settings.online ? 'ON' : 'OFF'}`,
         `*├✦ Offline Mode:* ${settings.offline ? 'ON' : 'OFF'}`,
-        `*├✦ Chatbot:* ${settings.chatbot ? 'ON' : 'OFF'}`,
+        `*├✦ Chatbot (${CHATBOT_NAME}):* ${settings.chatbot ? (settings.chatbotAll ? 'ON (ALL SMS)' : 'ON') : 'OFF'}`,
         `*╰───────────────────⊷*`,
       ].join('\n'),
     };
@@ -1825,23 +1837,34 @@ export async function runCoreCommand(params: {
         };
       }
       const nextVal =
-        arg === 'on' || arg === 'true'
+        arg === 'on' || arg === 'true' || arg === 'all' || arg === 'smart'
           ? true
           : arg === 'off' || arg === 'false'
           ? false
           : !settings[key];
       const patch: Partial<BotSessionSettings> = { [key]: nextVal } as Partial<BotSessionSettings>;
+      if (key === 'chatbot') {
+        if (arg === 'all') patch.chatbotAll = true;
+        else if (arg === 'smart' || arg === 'dm') patch.chatbotAll = false;
+      }
       if (key === 'offline' && nextVal) {
         patch.online = false;
       } else if (key === 'online' && nextVal) {
         patch.offline = false;
       }
-      updateSettings(patch);
+      const updated = updateSettings(patch);
       if (key === 'chatbot') {
+        const allGroupsMode = Boolean(updated.chatbotAll);
         return {
           text: nextVal
-            ? `🤖 *Chatbot is now ON!*\nSend any message in DM (or tag/reply me in groups) — I will reply automatically!`
-            : `🤖 *Chatbot is now OFF.*`,
+            ? [
+                `🤖 *${CHATBOT_NAME} (${CHATBOT_TEAM}) — Chatbot ON!*`,
+                `• Mode: *${allGroupsMode ? 'ALL SMS (DM + Kila SMS kwenye Group)' : 'ALL DMs + Mentions/Replies/NYONI-TECH kwenye Magroup'}*`,
+                `• Uwezo: Kuchunguza picha 🖼️, kutengeneza picha 🎨, kuangalia video 🎬, kukagua account za mitandao 🔎, na kujibu SMS zote 💬.`,
+                ``,
+                `_Badili mode:_ *${p}chatbot all* | *${p}chatbot smart* | *${p}chatbot off*`,
+              ].join('\n')
+            : `🤖 *${CHATBOT_NAME} Chatbot is now OFF.*`,
         };
       }
       if (key === 'online') {
@@ -3141,7 +3164,11 @@ export async function handleWhatsAppMessage(params: {
     }
   }
 
-  if (!text) return;
+  const rawMsgContent = normalizeMessageContent(msg.message) || unwrapMessage(msg.message);
+  const hasDirectChatbotMedia = Boolean(
+    rawMsgContent?.imageMessage || rawMsgContent?.videoMessage || rawMsgContent?.audioMessage
+  );
+  if (!text && !(settings.chatbot && hasDirectChatbotMedia)) return;
 
   // Defensive Group Security guard (.gcsecurity): activity tracking, anti-spam flood, link guard, warnings & admin alerts
   if (isGroupChat) {
@@ -3164,7 +3191,7 @@ export async function handleWhatsAppMessage(params: {
   }
 
   // Anti-link guard in groups — deletes offending link messages from non-admins
-  if (settings.antilink && isGroupChat && !isOwner && LINK_REGEX.test(text)) {
+  if (settings.antilink && isGroupChat && !isOwner && text && LINK_REGEX.test(text)) {
     const senderIsAdmin = await isGroupAdminUser(sock, remoteJid, Array.from(senderCandidates));
     if (!senderIsAdmin) {
       let deleted = false;
@@ -3272,7 +3299,7 @@ export async function handleWhatsAppMessage(params: {
       }
     }
 
-    // Live AI Chatbot mode (.chatbot on) — responds in DMs (including Message Yourself) & when mentioned/replied in groups
+    // Live AI Chatbot mode (NYONI-TECH, msaidizi wa NYONI-TECH TEAM) — replies to all SMS/images/videos/social links
     const remoteNumClean = remoteJid.split('@')[0].split(':')[0];
     const isSelfChat = Boolean(
       remoteNumClean &&
@@ -3282,9 +3309,10 @@ export async function handleWhatsAppMessage(params: {
     );
     if (
       settings.chatbot &&
+      !remoteJid.endsWith('@newsletter') &&
       (!msg.key.fromMe || isSelfChat) &&
       !text.startsWith('🤖 *') &&
-      !isRecentChatbotText(sessionPhone, remoteJid, text)
+      (!text || !isRecentChatbotText(sessionPhone, remoteJid, text))
     ) {
       const isGroup = remoteJid.endsWith('@g.us');
       const ctx = getQuotedContext(msg);
@@ -3296,21 +3324,84 @@ export async function handleWhatsAppMessage(params: {
         (Boolean(ctx?.participant) &&
           (ctx!.participant!.includes(sessionPhone) ||
             (Boolean(ownBotNumber) && ctx!.participant!.includes(ownBotNumber)) ||
-            (Boolean(ownBotLidNumber) && ctx!.participant!.includes(ownBotLidNumber))));
+            (Boolean(ownBotLidNumber) && ctx!.participant!.includes(ownBotLidNumber)))) ||
+        /\bnyoni[\s-]*tech\b|\bnyoni\b/i.test(text);
 
-      if (!isGroup || botMentioned) {
+      if (!isGroup || botMentioned || Boolean(settings.chatbotAll)) {
         try {
           if (!settings.offline) {
             void sendChatPresenceSafe(sock, 'composing', remoteJid, senderAlt);
           }
+
+          const chatQuotedInfo = buildQuotedWAMessage(msg, remoteJid);
+          let attachedMedia: MediaAttachment | undefined;
+          if (hasDirectChatbotMedia || chatQuotedInfo) {
+            const mediaSrc = await resolveMediaSource(
+              msg,
+              chatQuotedInfo,
+              sessionPhone,
+              remoteJid,
+              getStoredMessage
+            );
+            if (mediaSrc) {
+              const qc = mediaSrc.content;
+              let kind: MediaAttachment['kind'] | null = null;
+              let mimeType = 'image/jpeg';
+              let declaredLen = 0;
+              if (qc.imageMessage) {
+                kind = 'image';
+                mimeType = qc.imageMessage.mimetype || 'image/jpeg';
+                declaredLen = Number(qc.imageMessage.fileLength || 0);
+              } else if (qc.videoMessage) {
+                kind = 'video';
+                mimeType = qc.videoMessage.mimetype || 'video/mp4';
+                declaredLen = Number(qc.videoMessage.fileLength || 0);
+              } else if (qc.audioMessage) {
+                kind = 'audio';
+                mimeType = qc.audioMessage.mimetype || 'audio/ogg';
+                declaredLen = Number(qc.audioMessage.fileLength || 0);
+              }
+
+              if (kind) {
+                if (declaredLen > 25 * 1024 * 1024) {
+                  const errSent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                      text: `⚠️ Samahani, faili hilo ni kubwa mno (>25MB). Tuma video fupi kidogo ili *${CHATBOT_NAME}* iweze kuiangalia.`,
+                      linkPreview: null,
+                    },
+                    { quoted: msg }
+                  );
+                  rememberBotSentId(errSent?.key?.id);
+                  return;
+                }
+                const buf = await downloadAnyMediaBuffer(sock, mediaSrc.sourceMsg, qc).catch(() => null);
+                if (buf && buf.length > 0 && buf.length <= 25 * 1024 * 1024) {
+                  attachedMedia = { buffer: buf, mimeType, kind };
+                }
+              }
+            }
+          }
+
           const reply = await askChatbotReply(
             `${sessionPhone}:${remoteJid}`,
             text,
-            settings.botName
+            settings.botName,
+            attachedMedia
           );
-          if (reply && reply.trim() !== text.trim()) {
-            rememberChatbotText(sessionPhone, remoteJid, reply);
-            const sentChat = await sock.sendMessage(remoteJid, { text: reply, linkPreview: null }, { quoted: msg });
+          if (reply && (reply.imageBuffer || (reply.text && reply.text.trim() !== text.trim()))) {
+            if (reply.text) rememberChatbotText(sessionPhone, remoteJid, reply.text);
+            const sentChat = reply.imageBuffer
+              ? await sock.sendMessage(
+                  remoteJid,
+                  { image: reply.imageBuffer, caption: reply.text, linkPreview: null },
+                  { quoted: msg }
+                )
+              : await sock.sendMessage(
+                  remoteJid,
+                  { text: reply.text, linkPreview: null },
+                  { quoted: msg }
+                );
             rememberBotSentId(sentChat?.key?.id);
           }
         } catch (err: unknown) {
@@ -3375,6 +3466,57 @@ export async function handleWhatsAppMessage(params: {
       { quoted: msg }
     );
     return;
+  }
+
+  // Live Multimodal AI Command Support (.ai / .gemini / .gpt / .bot with attached or quoted image/video/voice)
+  if (AI_COMMAND_SET.has(cmd)) {
+    const aiMediaSrc = await resolveMediaSource(msg, quotedInfo, sessionPhone, remoteJid, getStoredMessage);
+    if (aiMediaSrc) {
+      const qc = aiMediaSrc.content;
+      let kind: MediaAttachment['kind'] | null = null;
+      let mimeType = 'image/jpeg';
+      let declaredLen = 0;
+      if (qc.imageMessage) {
+        kind = 'image';
+        mimeType = qc.imageMessage.mimetype || 'image/jpeg';
+        declaredLen = Number(qc.imageMessage.fileLength || 0);
+      } else if (qc.videoMessage) {
+        kind = 'video';
+        mimeType = qc.videoMessage.mimetype || 'video/mp4';
+        declaredLen = Number(qc.videoMessage.fileLength || 0);
+      } else if (qc.audioMessage) {
+        kind = 'audio';
+        mimeType = qc.audioMessage.mimetype || 'audio/ogg';
+        declaredLen = Number(qc.audioMessage.fileLength || 0);
+      }
+      if (kind) {
+        if (declaredLen > 25 * 1024 * 1024) {
+          await sock.sendMessage(
+            remoteJid,
+            { text: `⚠️ Video/faili ni kubwa sana (>25MB). Tuma video fupi ili *${CHATBOT_NAME}* iweze kuiangalia.` },
+            { quoted: msg }
+          );
+          return;
+        }
+        const buf = await downloadAnyMediaBuffer(sock, aiMediaSrc.sourceMsg, qc).catch(() => null);
+        if (buf && buf.length > 0 && buf.length <= 25 * 1024 * 1024) {
+          const aiRes = await askBotAI(cmd, rawArgs, { buffer: buf, mimeType, kind });
+          const sent = aiRes.imageBuffer
+            ? await sock.sendMessage(
+                remoteJid,
+                { image: aiRes.imageBuffer, caption: aiRes.text, contextInfo },
+                { quoted: msg }
+              )
+            : await sock.sendMessage(
+                remoteJid,
+                { text: `*〔 ${CHATBOT_NAME} · ${toSmallCaps(cmd)} 〕*\n\n${aiRes.text}`, contextInfo, linkPreview: null },
+                { quoted: msg }
+              );
+          rememberBotSentId(sent?.key?.id);
+          return;
+        }
+      }
+    }
   }
 
   // --- LIVE BAILEYS: PAIR & SESSION_ID (.pair <number>) ---

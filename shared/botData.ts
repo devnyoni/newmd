@@ -24,6 +24,7 @@ export interface BotSessionSettings {
   offline: boolean;
   unstatus: boolean;
   chatbot: boolean;
+  chatbotAll?: boolean;
   vvCmd: string;
   botImage?: string;
   sudo: string[];
@@ -55,6 +56,7 @@ export const DEFAULT_SESSION_SETTINGS: BotSessionSettings = {
   offline: false,
   unstatus: false,
   chatbot: false,
+  chatbotAll: false,
   vvCmd: 'vv',
   sudo: ['255610209120'],
 };
