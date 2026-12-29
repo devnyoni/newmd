@@ -1,8 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
 import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
 import { syncPluginCommandsByCategory, type BotSessionSettings } from '../shared/botData.ts';
+
+const requireFromHere = createRequire(import.meta.url);
 
 export interface PluginContext {
   cmd: string;
@@ -23,6 +26,7 @@ export interface PluginContext {
   sendVideo?: (video: string | Buffer, caption?: string) => Promise<void>;
   sendAudio?: (audio: string | Buffer, ptt?: boolean) => Promise<void>;
   react: (emoji: string) => Promise<void>;
+  onSentMessage?: (id?: string | null) => void;
   log: (msg: string) => void;
 }
 
@@ -58,6 +62,21 @@ export interface CategoryPackExport {
   handlers?: Record<string, PluginRunFn | Omit<StandalonePlugin, 'name'>>;
 }
 
+type HandlerFunctionPlugin = ((
+  m: Record<string, unknown>,
+  extra: Record<string, unknown>
+) => Promise<unknown> | unknown) & {
+  command?: RegExp | string | string[];
+  tags?: string[] | string;
+  category?: string;
+  help?: string[] | string;
+  description?: string;
+  owner?: boolean;
+  ownerOnly?: boolean;
+  rowner?: boolean;
+  name?: string;
+};
+
 interface LoadedPluginRecord {
   file: string;
   plugin: StandalonePlugin;
@@ -92,6 +111,194 @@ function normalizeCategory(raw?: string, fallback = 'PLUGINS'): string {
 
 function isValidCommandName(name: string): boolean {
   return /^[a-z0-9_-]{1,32}$/.test(name);
+}
+
+function extractNamesFromRegex(rx: RegExp): string[] {
+  let src = rx.source.trim();
+  if (src.startsWith('^')) src = src.slice(1);
+  if (src.endsWith('$')) src = src.slice(0, -1);
+  if (src.startsWith('(') && src.endsWith(')')) {
+    const inner = src.slice(1, -1);
+    if (!inner.includes('(') && !inner.includes(')')) {
+      src = inner.startsWith('?:') ? inner.slice(2) : inner;
+    }
+  }
+  return src
+    .split('|')
+    .map((part) => normalizeName(part.replace(/^\?:|\\|\?$/g, '')))
+    .filter(isValidCommandName);
+}
+
+function extractHandlerCommandNames(fn: HandlerFunctionPlugin, relPath: string): string[] {
+  const names: string[] = [];
+  if (fn.command instanceof RegExp) {
+    names.push(...extractNamesFromRegex(fn.command));
+  } else if (Array.isArray(fn.command)) {
+    for (const c of fn.command) {
+      const clean = normalizeName(String(c));
+      if (isValidCommandName(clean)) names.push(clean);
+    }
+  } else if (typeof fn.command === 'string') {
+    for (const part of fn.command.split(/[|,\s]+/)) {
+      const clean = normalizeName(part);
+      if (isValidCommandName(clean)) names.push(clean);
+    }
+  }
+
+  if (names.length === 0 && typeof fn.name === 'string' && fn.name !== 'handler') {
+    const clean = normalizeName(fn.name);
+    if (isValidCommandName(clean)) names.push(clean);
+  }
+
+  if (names.length === 0 && Array.isArray(fn.help) && fn.help[0]) {
+    const firstWord = normalizeName(String(fn.help[0]).split(/\s+/)[0] || '');
+    if (isValidCommandName(firstWord)) names.push(firstWord);
+  }
+
+  if (names.length === 0) {
+    const base = normalizeName(path.basename(relPath, path.extname(relPath)));
+    if (isValidCommandName(base)) names.push(base);
+  }
+
+  return Array.from(new Set(names));
+}
+
+function extractQuotedTextFromWAMessage(msg?: WAMessage): {
+  text: string;
+  sender?: string;
+  message?: unknown;
+} | null {
+  const m = msg?.message as Record<string, Record<string, unknown>> | undefined;
+  if (!m) return null;
+  const ctx =
+    (m.extendedTextMessage?.contextInfo as Record<string, unknown> | undefined) ||
+    (m.imageMessage?.contextInfo as Record<string, unknown> | undefined) ||
+    (m.videoMessage?.contextInfo as Record<string, unknown> | undefined) ||
+    (m.documentMessage?.contextInfo as Record<string, unknown> | undefined);
+  const quotedMsg = ctx?.quotedMessage as Record<string, Record<string, unknown>> | undefined;
+  if (!quotedMsg) return null;
+  const qText =
+    (typeof quotedMsg.conversation === 'string' ? quotedMsg.conversation : '') ||
+    (typeof quotedMsg.extendedTextMessage?.text === 'string'
+      ? quotedMsg.extendedTextMessage.text
+      : '') ||
+    (typeof quotedMsg.imageMessage?.caption === 'string' ? quotedMsg.imageMessage.caption : '') ||
+    (typeof quotedMsg.videoMessage?.caption === 'string' ? quotedMsg.videoMessage.caption : '') ||
+    '';
+  return {
+    text: qText,
+    sender: typeof ctx?.participant === 'string' ? ctx.participant : undefined,
+    message: quotedMsg,
+  };
+}
+
+function adaptHandlerFunction(
+  fn: HandlerFunctionPlugin,
+  relPath: string,
+  folderCategory?: string
+): StandalonePlugin | null {
+  const cmdNames = extractHandlerCommandNames(fn, relPath);
+  if (cmdNames.length === 0) return null;
+
+  const firstTag = Array.isArray(fn.tags)
+    ? fn.tags.find((t) => typeof t === 'string' && t.trim().length > 0)
+    : typeof fn.tags === 'string'
+    ? fn.tags
+    : undefined;
+  const category = normalizeCategory(fn.category || firstTag || folderCategory, 'PLUGINS');
+  const desc =
+    fn.description ||
+    (Array.isArray(fn.help) ? fn.help.join(' | ') : typeof fn.help === 'string' ? fn.help : '') ||
+    `Plugin from ${relPath}`;
+
+  return {
+    name: cmdNames[0],
+    aliases: cmdNames.slice(1),
+    category,
+    description: desc,
+    ownerOnly: Boolean(fn.ownerOnly ?? fn.owner ?? fn.rowner),
+    run: async (ctx: PluginContext): Promise<PluginReturn> => {
+      const chatId = ctx.remoteJid || 'simulator@s.whatsapp.net';
+      const senderJid =
+        ctx.msg?.key?.participant ||
+        (ctx.senderNumber ? `${ctx.senderNumber}@s.whatsapp.net` : '0@s.whatsapp.net');
+      const quoted = extractQuotedTextFromWAMessage(ctx.msg);
+
+      const mObj: Record<string, unknown> = {
+        chat: chatId,
+        sender: senderJid,
+        fromMe: Boolean(ctx.msg?.key?.fromMe),
+        isGroup: ctx.isGroup,
+        text: ctx.rawArgs,
+        key: ctx.msg?.key,
+        message: ctx.msg?.message,
+        quoted,
+        reply: (txt: string) => ctx.reply(String(txt)),
+        react: (emoji: string) => ctx.react(String(emoji)),
+      };
+
+      const connProxy = ctx.sock
+        ? new Proxy(ctx.sock, {
+            get(target, prop, receiver) {
+              if (prop === 'sendMessage') {
+                return async (
+                  jid: string,
+                  content: Parameters<WASocket['sendMessage']>[1],
+                  options?: Parameters<WASocket['sendMessage']>[2]
+                ) => {
+                  const sent = await target.sendMessage(jid, content, options);
+                  ctx.onSentMessage?.(sent?.key?.id);
+                  return sent;
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          })
+        : {
+            sendMessage: async (
+              _jid: string,
+              content: Record<string, unknown>
+            ) => {
+              if (typeof content?.text === 'string') {
+                await ctx.reply(content.text);
+              } else if (content?.image && ctx.sendImage) {
+                const img = content.image as string | Buffer | { url?: string };
+                const src = typeof img === 'object' && img && 'url' in img ? img.url || '' : img;
+                if (src) await ctx.sendImage(src as string | Buffer, String(content.caption || ''));
+              } else if (content?.video && ctx.sendVideo) {
+                const vid = content.video as string | Buffer | { url?: string };
+                const src = typeof vid === 'object' && vid && 'url' in vid ? vid.url || '' : vid;
+                if (src) await ctx.sendVideo(src as string | Buffer, String(content.caption || ''));
+              } else if (content?.audio && ctx.sendAudio) {
+                const aud = content.audio as string | Buffer | { url?: string };
+                const src = typeof aud === 'object' && aud && 'url' in aud ? aud.url || '' : aud;
+                if (src) await ctx.sendAudio(src as string | Buffer, Boolean(content.ptt));
+              }
+              return { key: { id: 'sim-msg' } };
+            },
+          };
+
+      const out = await fn(mObj, {
+        conn: connProxy,
+        sock: connProxy,
+        text: ctx.rawArgs,
+        args: ctx.args,
+        usedPrefix: ctx.prefix,
+        prefix: ctx.prefix,
+        command: ctx.cmd,
+        isGroup: ctx.isGroup,
+        isOwner: ctx.isOwner,
+        isAdmin: ctx.isOwner,
+        settings: ctx.settings,
+        reply: (txt: string) => ctx.reply(String(txt)),
+        react: (emoji: string) => ctx.react(String(emoji)),
+      });
+
+      if (typeof out === 'string' && out.trim()) return out;
+      if (out && typeof out === 'object' && 'text' in out) return out as PluginReturn;
+      return undefined;
+    },
+  };
 }
 
 function isValidSinglePlugin(value: unknown): value is StandalonePlugin {
@@ -211,6 +418,25 @@ class PluginLoader {
     return out;
   }
 
+  private async importPluginModule(fullPath: string, mtimeMs: number): Promise<Record<string, unknown>> {
+    const fileUrl = `${pathToFileURL(fullPath).href}?v=${mtimeMs}`;
+    try {
+      return (await import(fileUrl)) as Record<string, unknown>;
+    } catch (esmErr: unknown) {
+      const msg = esmErr instanceof Error ? esmErr.message : String(esmErr);
+      if (
+        fullPath.endsWith('.js') &&
+        /module is not defined|exports is not defined|require is not defined|CommonJS/i.test(msg)
+      ) {
+        const resolved = requireFromHere.resolve(fullPath);
+        delete requireFromHere.cache[resolved];
+        const loaded = requireFromHere(resolved);
+        return loaded && typeof loaded === 'object' ? { default: loaded, ...(loaded as Record<string, unknown>) } : { default: loaded };
+      }
+      throw esmErr;
+    }
+  }
+
   async reload(): Promise<{ loaded: number; totalMenuCommands: number; errors: string[] }> {
     const errors: string[] = [];
     const nextMap = new Map<string, LoadedPluginRecord>();
@@ -255,9 +481,8 @@ class PluginLoader {
         try {
           const stat = fs.statSync(fullPath);
           if (!stat.isFile()) continue;
-          const fileUrl = `${pathToFileURL(fullPath).href}?v=${stat.mtimeMs}`;
-          const mod = (await import(fileUrl)) as Record<string, unknown>;
-          const candidate = mod.default ?? mod.plugin ?? mod.command;
+          const mod = await this.importPluginModule(fullPath, stat.mtimeMs);
+          const candidate = mod.default ?? mod.plugin ?? mod.command ?? mod.handler;
 
           if (isValidSinglePlugin(candidate)) {
             registerExecutable(relPath, {
@@ -265,6 +490,18 @@ class PluginLoader {
               category: candidate.category || folderCategory || 'PLUGINS',
             });
             continue;
+          }
+
+          if (typeof candidate === 'function') {
+            const adapted = adaptHandlerFunction(
+              candidate as HandlerFunctionPlugin,
+              relPath,
+              folderCategory
+            );
+            if (adapted) {
+              registerExecutable(relPath, adapted);
+              continue;
+            }
           }
 
           if (isCategoryPack(candidate)) {
@@ -324,7 +561,6 @@ class PluginLoader {
               }
             }
 
-            // Also pick up any extra handlers added in `handlers` that weren't listed in `commands`
             for (const [key, val] of Object.entries(handlersObj)) {
               const clean = normalizeName(key);
               if (isValidCommandName(clean) && !nextMap.has(clean)) {
@@ -342,7 +578,7 @@ class PluginLoader {
             continue;
           }
 
-          errors.push(`${relPath}: must export { name, run } or { category, commands }`);
+          errors.push(`${relPath}: must export { name, run }, handler(m, ctx), or { category, commands }`);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`${relPath}: ${msg}`);
