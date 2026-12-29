@@ -13,7 +13,7 @@ export default {
     "autoread", "autotyping", "recording", "statusview", "statuslike", "unstatus",
     "autoreact", "antilink", "antidelete", "antitag", "antimention", "antiuse",
     "antivv", "autovv", "offline", "welcome", "goodbye", "sudo",
-    "delsudo", "listsudo",
+    "delsudo", "listsudo", "times",
   ],
   handlers: {
     // Mfano: ongeza command mpya hapa:
