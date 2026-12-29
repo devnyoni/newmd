@@ -2222,24 +2222,34 @@ export async function runCoreCommand(params: {
   });
   if (dynamicReply) return dynamicReply;
 
-  // List / reload standalone plugins inside /plugins/*.mjs
+  // List / reload standalone plugins & category packs inside /plugins/*.mjs
   if (cmd === 'plugins' || cmd === 'listplugins') {
     const list = pluginLoader.listPlugins();
-    if (!list.length) {
+    const packs = pluginLoader.listCategoryPacks();
+    const packLines = packs.length
+      ? [
+          `📂 *Category Packs (${packs.length} files, ${packs.reduce((s, pk) => s + pk.commandCount, 0)} cmds):*`,
+          packs.map((pk) => `\`${pk.file}\` (${pk.commandCount})`).join(', '),
+          '',
+        ]
+      : [];
+    if (!list.length && !packs.length) {
       return {
-        text: `📦 *Standalone Plugins (0)*\nAdd any *.mjs* or *.js* file to the *plugins/* folder — it auto-loads without restarting the bot.`,
+        text: `📦 *Standalone Plugins (0)*\nAdd any *.mjs* or *.js* file to the *plugins/* folder — it auto-loads without restarting the bot and places commands in their category in *${p}menu*.`,
       };
     }
     const lines = list.map(
       (pl, i) =>
-        `${i + 1}. *${p}${pl.name}*${pl.aliases.length ? ` _(${pl.aliases.map((a) => `${p}${a}`).join(', ')})_` : ''}\n    📄 \`plugins/${pl.file}\` — ${pl.description}`
+        `${i + 1}. *${p}${pl.name}* [${pl.category}]${pl.aliases.length ? ` _(${pl.aliases.map((a) => `${p}${a}`).join(', ')})_` : ''}\n    📄 \`plugins/${pl.file}\` — ${pl.description}`
     );
     return {
       text: [
-        `*╭┈〔 ${settings.botName} PLUGINS (${list.length}) 〕┈⊷*`,
-        ...lines,
+        `*╭┈〔 ${settings.botName} PLUGINS 〕┈⊷*`,
+        ...packLines,
+        `🧩 *Custom Plugins (${list.length}):*`,
+        ...(lines.length ? lines : ['_No custom handlers yet — edit any category file or copy plugins/_template.mjs._']),
         `*╰────────────────────────⊷*`,
-        `_Drop a new *.mjs* file into *plugins/* or run *${p}reloadplugins*._`,
+        `_Drop a *.mjs* file into *plugins/* (or *plugins/<CATEGORY>/*) and run *${p}reloadplugins* — commands auto-sync to *${p}menu*!_`,
       ].join('\n'),
     };
   }
@@ -2252,7 +2262,8 @@ export async function runCoreCommand(params: {
     return {
       text: [
         `🔄 *Plugins Reloaded!*`,
-        `• Loaded: *${res.loaded}* file(s)`,
+        `• Custom Plugins: *${res.loaded}*`,
+        `• Total Menu Commands: *${res.totalMenuCommands}*`,
         ...(res.errors.length ? [`• Skipped: ${res.errors.join(' | ').slice(0, 200)}`] : []),
       ].join('\n'),
     };
@@ -2261,6 +2272,10 @@ export async function runCoreCommand(params: {
   // Execute standalone plugin cleanly in web simulator too
   if (pluginLoader.hasPlugin(cmd)) {
     let simReply = '';
+    let simImageUrl: string | undefined;
+    let simImageBuffer: Buffer | undefined;
+    let simVideoUrl: string | undefined;
+    let simAudioUrl: string | undefined;
     await pluginLoader.executeLive(cmd, {
       cmd,
       args,
@@ -2269,14 +2284,35 @@ export async function runCoreCommand(params: {
       runtimeMs,
       senderNumber: senderNumber || settings.ownerNumber,
       isOwner,
+      isGroup: false,
       prefix: p,
       reply: async (txt) => {
         simReply = simReply ? `${simReply}\n${txt}` : txt;
       },
+      sendImage: async (img, caption) => {
+        if (typeof img === 'string') simImageUrl = img;
+        else simImageBuffer = img;
+        if (caption) simReply = simReply ? `${simReply}\n${caption}` : caption;
+      },
+      sendVideo: async (vid, caption) => {
+        if (typeof vid === 'string') simVideoUrl = vid;
+        if (caption) simReply = simReply ? `${simReply}\n${caption}` : caption;
+      },
+      sendAudio: async (aud) => {
+        if (typeof aud === 'string') simAudioUrl = aud;
+      },
       react: async () => {},
       log: () => {},
     });
-    if (simReply) return { text: simReply };
+    if (simReply || simImageUrl || simImageBuffer || simVideoUrl || simAudioUrl) {
+      return {
+        text: simReply,
+        imageUrl: simImageUrl,
+        imageBuffer: simImageBuffer,
+        videoUrl: simVideoUrl,
+        audioUrl: simAudioUrl,
+      };
+    }
   }
 
   // --- GAMES, UTILITY, EXTRA AI, ANIME, FUN, MAIN, SEARCH, TOOLS ---
@@ -5537,6 +5573,7 @@ export async function handleWhatsAppMessage(params: {
       runtimeMs,
       senderNumber,
       isOwner,
+      isGroup: isGroupChat,
       prefix,
       sessionPhone,
       remoteJid,
@@ -5545,6 +5582,27 @@ export async function handleWhatsAppMessage(params: {
       reply: async (txt) => {
         const sent = await sock
           .sendMessage(remoteJid, { text: txt, contextInfo, linkPreview: null }, { quoted: msg })
+          .catch(() => undefined);
+        rememberBotSentId(sent?.key?.id);
+      },
+      sendImage: async (img, caption) => {
+        const payload = typeof img === 'string' ? { url: img } : img;
+        const sent = await sock
+          .sendMessage(remoteJid, { image: payload, caption, contextInfo, linkPreview: null }, { quoted: msg })
+          .catch(() => undefined);
+        rememberBotSentId(sent?.key?.id);
+      },
+      sendVideo: async (vid, caption) => {
+        const payload = typeof vid === 'string' ? { url: vid } : vid;
+        const sent = await sock
+          .sendMessage(remoteJid, { video: payload, caption, contextInfo, linkPreview: null }, { quoted: msg })
+          .catch(() => undefined);
+        rememberBotSentId(sent?.key?.id);
+      },
+      sendAudio: async (aud, ptt = false) => {
+        const payload = typeof aud === 'string' ? { url: aud } : aud;
+        const sent = await sock
+          .sendMessage(remoteJid, { audio: payload, mimetype: 'audio/mpeg', ptt, contextInfo }, { quoted: msg })
           .catch(() => undefined);
         rememberBotSentId(sent?.key?.id);
       },

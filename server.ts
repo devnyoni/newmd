@@ -7,7 +7,7 @@ import { runCoreCommand } from './server/commands.ts';
 import { autoUpdater } from './server/autoUpdater.ts';
 import { pluginLoader } from './server/pluginLoader.ts';
 import { gcSecurity } from './server/gcSecurity.ts';
-import { DEFAULT_SESSION_SETTINGS } from './shared/botData.ts';
+import { BOT_CONFIG, COMMAND_CATEGORIES, DEFAULT_SESSION_SETTINGS } from './shared/botData.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -318,7 +318,17 @@ async function startServer() {
   app.get('/api/plugins', (_req, res) => {
     res.json({
       plugins: pluginLoader.listPlugins(),
+      categoryPacks: pluginLoader.listCategoryPacks(),
+      totalCommands: BOT_CONFIG.totalCommands,
       lastError: pluginLoader.getLastError(),
+    });
+  });
+
+  // Live Menu Categories endpoint (automatically reflects plugins/*.mjs by category)
+  app.get('/api/menu', (_req, res) => {
+    res.json({
+      totalCommands: BOT_CONFIG.totalCommands,
+      categories: COMMAND_CATEGORIES,
     });
   });
 

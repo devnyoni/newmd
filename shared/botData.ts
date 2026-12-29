@@ -361,31 +361,103 @@ const CATEGORY_ICONS: Record<string, string> = {
   TEXT: '✍️',
   TOOLS: '🧰',
   UTILITY: '💠',
+  PLUGINS: '🔌',
   CUSTOM: '✨',
 };
 
+const CORE_CATEGORIES_SNAPSHOT: CommandCategory[] = COMMAND_CATEGORIES.map((c) => ({
+  name: c.name,
+  commands: [...c.commands],
+}));
+
+let customAutoCmds: string[] = [];
+let pluginManifestEntries: Array<{ name: string; category: string }> = [];
+let replaceCoreWithPlugins = false;
+
+function rebuildCommandCategories(): number {
+  const map = new Map<string, string[]>();
+  const seen = new Set<string>();
+
+  const addCmd = (catRaw: string, nameRaw: string) => {
+    const cat = (catRaw || 'PLUGINS').trim().toUpperCase() || 'PLUGINS';
+    const cmd = nameRaw.toLowerCase().replace(/^\./, '').trim();
+    if (!/^[a-z0-9_-]{1,32}$/.test(cmd)) return;
+    if (seen.has(cmd)) return;
+    seen.add(cmd);
+    let list = map.get(cat);
+    if (!list) {
+      list = [];
+      map.set(cat, list);
+    }
+    list.push(cmd);
+  };
+
+  if (!replaceCoreWithPlugins) {
+    for (const coreCat of CORE_CATEGORIES_SNAPSHOT) {
+      for (const cmd of coreCat.commands) {
+        addCmd(coreCat.name, cmd);
+      }
+    }
+  }
+
+  for (const entry of pluginManifestEntries) {
+    addCmd(entry.category, entry.name);
+  }
+
+  for (const custom of customAutoCmds) {
+    addCmd('CUSTOM', custom);
+  }
+
+  // Keep core categories in their canonical order first, then any custom/new plugin categories
+  const coreOrder = CORE_CATEGORIES_SNAPSHOT.map((c) => c.name);
+  const nextCategories: CommandCategory[] = [];
+  for (const name of coreOrder) {
+    const cmds = map.get(name);
+    if (cmds && cmds.length > 0) {
+      nextCategories.push({ name, commands: cmds });
+      map.delete(name);
+    }
+  }
+  const extraNames = Array.from(map.keys()).sort((a, b) => {
+    if (a === 'CUSTOM') return 1;
+    if (b === 'CUSTOM') return -1;
+    return a.localeCompare(b);
+  });
+  for (const name of extraNames) {
+    const cmds = map.get(name);
+    if (cmds && cmds.length > 0) {
+      nextCategories.push({ name, commands: cmds });
+    }
+  }
+
+  COMMAND_CATEGORIES.splice(0, COMMAND_CATEGORIES.length, ...nextCategories);
+  BOT_CONFIG.totalCommands = new Set(
+    COMMAND_CATEGORIES.flatMap((c) => c.commands)
+  ).size;
+  return BOT_CONFIG.totalCommands;
+}
+
+export function syncPluginCommandsByCategory(
+  entries: Array<{ name: string; category: string }>,
+  hasCategoryPacks = false
+): number {
+  pluginManifestEntries = entries.map((e) => ({
+    name: e.name,
+    category: e.category || 'PLUGINS',
+  }));
+  replaceCoreWithPlugins = hasCategoryPacks;
+  return rebuildCommandCategories();
+}
+
 export function syncCustomCommandNames(names: string[]): number {
-  const clean = Array.from(
+  customAutoCmds = Array.from(
     new Set(
       names
         .map((n) => n.toLowerCase().replace(/^\./, '').trim())
         .filter((n) => /^[a-z0-9_]{1,28}$/.test(n))
     )
   ).sort();
-
-  const existingIdx = COMMAND_CATEGORIES.findIndex((c) => c.name === 'CUSTOM');
-  if (clean.length === 0) {
-    if (existingIdx !== -1) COMMAND_CATEGORIES.splice(existingIdx, 1);
-  } else if (existingIdx !== -1) {
-    COMMAND_CATEGORIES[existingIdx].commands = clean;
-  } else {
-    COMMAND_CATEGORIES.push({ name: 'CUSTOM', commands: clean });
-  }
-
-  BOT_CONFIG.totalCommands = new Set(
-    COMMAND_CATEGORIES.flatMap((c) => c.commands)
-  ).size;
-  return BOT_CONFIG.totalCommands;
+  return rebuildCommandCategories();
 }
 
 export function buildMenuText(options: {
@@ -397,7 +469,10 @@ export function buildMenuText(options: {
   chatbot?: boolean;
   runtimeMs?: number;
   categoryFilter?: string;
+  categories?: CommandCategory[];
 }): string {
+  const allCats = options.categories || COMMAND_CATEGORIES;
+  const totalCount = new Set(allCats.flatMap((c) => c.commands)).size;
   const botName = options.botName || BOT_CONFIG.botName;
   const owner = options.ownerNumber || BOT_CONFIG.ownerNumber;
   const prefix = options.prefix || BOT_CONFIG.prefix;
@@ -413,7 +488,7 @@ export function buildMenuText(options: {
     `║ ◈ *ᴘʀᴇғɪx:* [ ${prefix} ]`,
     `║ ◈ *ᴍᴏᴅᴇ:* ${toSmallCaps(mode)}`,
     `║ ◈ *ᴄʜᴀᴛʙᴏᴛ:* ${chatbotState}`,
-    `║ ◈ *ᴄᴏᴍᴍᴀɴᴅs:* ${BOT_CONFIG.totalCommands}`,
+    `║ ◈ *ᴄᴏᴍᴍᴀɴᴅs:* ${totalCount}`,
     `║ ◈ *ʀᴜɴᴛɪᴍᴇ:* ${runtime}`,
     `║ ◈ *ᴠᴇʀsɪᴏɴ:* ${BOT_CONFIG.version}`,
     `╚════════════════════════╝`,
@@ -421,10 +496,10 @@ export function buildMenuText(options: {
   ].join('\n');
 
   const categories = options.categoryFilter
-    ? COMMAND_CATEGORIES.filter(
+    ? allCats.filter(
         (c) => c.name.toLowerCase() === options.categoryFilter?.toLowerCase()
       )
-    : COMMAND_CATEGORIES;
+    : allCats;
 
   const body = categories
     .map((cat) => {

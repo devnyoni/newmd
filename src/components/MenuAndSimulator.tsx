@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Search, Send } from 'lucide-react';
 import {
   BOT_CONFIG,
   COMMAND_CATEGORIES,
+  type CommandCategory,
   buildMenuText,
   toSmallCaps,
 } from '../../shared/botData';
@@ -45,9 +46,27 @@ export const MenuAndSimulator: React.FC<MenuAndSimulatorProps> = ({
   const [simImage, setSimImage] = useState<string | null>(BOT_CONFIG.botImage);
   const [simLoading, setSimLoading] = useState(false);
 
+  const [liveCategories, setLiveCategories] = useState<CommandCategory[]>(COMMAND_CATEGORIES);
+  const [liveTotalCommands, setLiveTotalCommands] = useState<number>(BOT_CONFIG.totalCommands);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/menu')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { categories?: CommandCategory[]; totalCommands?: number } | null) => {
+        if (!active || !data?.categories?.length) return;
+        setLiveCategories(data.categories);
+        if (typeof data.totalCommands === 'number') setLiveTotalCommands(data.totalCommands);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const filteredCategories = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return COMMAND_CATEGORIES.filter(
+    return liveCategories.filter(
       (cat) => selectedCategory === 'ALL' || cat.name === selectedCategory
     )
       .map((cat) => ({
@@ -57,7 +76,7 @@ export const MenuAndSimulator: React.FC<MenuAndSimulatorProps> = ({
           : cat.commands,
       }))
       .filter((cat) => cat.commands.length > 0);
-  }, [selectedCategory, searchQuery]);
+  }, [liveCategories, selectedCategory, searchQuery]);
 
   const formattedMenuPreview = useMemo(() => {
     return buildMenuText({
@@ -67,8 +86,9 @@ export const MenuAndSimulator: React.FC<MenuAndSimulatorProps> = ({
       mode: BOT_CONFIG.mode,
       runtimeMs: serverUptimeMs,
       categoryFilter: selectedCategory === 'ALL' ? undefined : selectedCategory,
+      categories: liveCategories,
     });
-  }, [selectedCategory, serverUptimeMs]);
+  }, [liveCategories, selectedCategory, serverUptimeMs]);
 
   const handleCopyMenu = () => {
     navigator.clipboard.writeText(formattedMenuPreview);
@@ -105,7 +125,7 @@ export const MenuAndSimulator: React.FC<MenuAndSimulatorProps> = ({
             Command Menu &amp; Live Tester
           </h2>
           <p className="text-sm text-slate-400 mt-1">
-            Browse all {BOT_CONFIG.totalCommands} commands across {COMMAND_CATEGORIES.length} categories or test responses directly.
+            Browse all {liveTotalCommands} commands across {liveCategories.length} categories or test responses directly.
           </p>
         </div>
 
@@ -161,9 +181,9 @@ export const MenuAndSimulator: React.FC<MenuAndSimulatorProps> = ({
                 : 'bg-[#11141a] border-slate-800 text-slate-400 hover:text-slate-200'
             }`}
           >
-            ALL ({BOT_CONFIG.totalCommands})
+            ALL ({liveTotalCommands})
           </button>
-          {COMMAND_CATEGORIES.map((cat) => (
+          {liveCategories.map((cat) => (
             <button
               key={cat.name}
               type="button"
