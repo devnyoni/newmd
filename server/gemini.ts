@@ -15,9 +15,9 @@ interface GeminiAttemptConfig {
 }
 
 const GEMINI_MULTIMODAL_ATTEMPTS: GeminiAttemptConfig[] = [
-  { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
-  { model: 'gemini-helium', thinkingLevel: 'low' },
   { model: 'gemini-3.5-flash-lite' },
+  { model: 'gemini-helium', thinkingLevel: 'low' },
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
 ];
 
 export interface MediaAttachment {
@@ -48,11 +48,10 @@ function getGeminiClient(): GoogleGenAI | null {
 
 function buildChatbotSystemInstruction(botName: string): string {
   return [
-    `You are ${CHATBOT_NAME}, the smart WhatsApp AI assistant of ${CHATBOT_TEAM} (operating inside ${botName}).`,
-    `Always refer to yourself as ${CHATBOT_NAME}, msaidizi wa ${CHATBOT_TEAM}. Never claim to be made by any third-party bot brand.`,
-    `Capabilities: analyzing photos/images, watching and summarizing videos, generating images, researching public social media accounts and links, and answering all user messages accurately.`,
-    `If anyone asks for the official owner/team phone number, give ONLY +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}).`,
-    `Reply naturally in the user's language (Swahili or English). Keep replies helpful, well-structured, and crisp for WhatsApp.`,
+    `You are ${CHATBOT_NAME}, the fast WhatsApp AI assistant of ${CHATBOT_TEAM} (${botName}).`,
+    `Refer to yourself as ${CHATBOT_NAME}, msaidizi wa ${CHATBOT_TEAM}. Never mention any other AI/bot brand.`,
+    `Official owner/team WhatsApp: +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}).`,
+    `Reply naturally in the user's language (Swahili or English) in 1 to 3 crisp, helpful sentences.`,
   ].join(' ');
 }
 
@@ -93,7 +92,33 @@ function isOwnerNumberQuestion(prompt: string): boolean {
 
 function isCreatorIdentityQuestion(prompt: string): boolean {
   const q = prompt.toLowerCase();
-  return /\b(nani aliye(ku)?tengeneza|nani (ni )?mmiliki|nani (ni )?owner|who (created|made|owns) you|creator|developer|wewe ni nani|who are you|jina lako|unaitwa nani)\b/.test(q);
+  return /\b(nani aliye(ku)?tengeneza|nani ali(ku)?tengeneza|unatengenezwa na nani|nani (ni )?mmiliki|nani mwenye bot|nani (ni )?owner|who (created|made|owns) you|creator|developer|wewe ni nani|who are you|jina lako|unaitwa nani)\b/.test(q);
+}
+
+function matchQuickGreeting(prompt: string): string | null {
+  const clean = prompt.toLowerCase().replace(/[!?.🙏🔥❤️😁😂👋⚡✨]+/g, '').trim();
+  if (/^(hi|hello|hey|yo|oy|oya|mambo|mambo vipi|vipi|niaje|sasa|habari|habari yako|za asubuhi|za mchana|za jioni|salama|shikamoo|bro|mkuu)$/.test(clean)) {
+    const isSwahili = /^(oy|oya|mambo|mambo vipi|vipi|niaje|sasa|habari|habari yako|za |salama|shikamoo|mkuu)/.test(clean);
+    if (isSwahili) {
+      const pool = [
+        `Poa kabisa! Niambie nikusaidie nini leo? ⚡`,
+        `Salama sana! Niko hapa — uliza chochote nikujibu chapu. 💬`,
+        `Fresh kabisa! Tupo pamoja, una swali gani? 🤖`,
+      ];
+      return pool[Math.floor(Math.random() * pool.length)];
+    }
+    const enPool = [
+      `Hey! I'm *${CHATBOT_NAME}* — how can I help you today? ⚡`,
+      `Hello! Ready whenever you are. Ask me anything! 💬`,
+    ];
+    return enPool[Math.floor(Math.random() * enPool.length)];
+  }
+  if (/^(asante|asanteni|shukran|thanks|thank you|thx|poa|sawa|ok|okay|nzuri)$/.test(clean)) {
+    return /^thanks|thank you|thx|ok|okay$/.test(clean)
+      ? `You're welcome! Let me know if you need anything else. ⚡`
+      : `Karibu sana! Niko tayari muda wowote ukihitaji msaada. ⚡`;
+  }
+  return null;
 }
 
 function extractImageGenerationPrompt(text: string): string | null {
@@ -138,10 +163,10 @@ function isSocialOrVideoAccountQuery(text: string): boolean {
   return mentionsPlatform && asksAccountOrVideo;
 }
 
-async function askSilaAI(promptText: string): Promise<string | null> {
+async function askSilaAI(promptText: string, timeoutMs = 4000): Promise<string | null> {
   try {
     const res = await fetch(`${SILA_AI_ENDPOINT}${encodeURIComponent(promptText)}`, {
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         'User-Agent': 'Mozilla/5.0 NYONI-TECH-Bot/7.0',
         Accept: 'application/json, text/plain, */*',
@@ -166,6 +191,23 @@ async function askSilaAI(promptText: string): Promise<string | null> {
       if (!raw.startsWith('<')) return brandReplyAsNyoniTech(raw);
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+async function raceFastestNonNull(tasks: Array<Promise<string | null>>): Promise<string | null> {
+  if (!tasks.length) return null;
+  try {
+    return await Promise.any(
+      tasks.map((task) =>
+        task.then((val) => {
+          const clean = val?.trim();
+          if (clean) return clean;
+          throw new Error('empty');
+        })
+      )
+    );
   } catch {
     return null;
   }
@@ -258,12 +300,12 @@ async function callGeminiInteraction(
   return null;
 }
 
-async function askFreeAIFallback(prompt: string, systemHint: string): Promise<string | null> {
+async function askFreeAIFallback(prompt: string, systemHint: string, timeoutMs = 4500): Promise<string | null> {
   try {
     const query = `${systemHint}\n\nUser: ${prompt}`;
     const res = await fetch(
       `https://text.pollinations.ai/${encodeURIComponent(query)}?model=openai`,
-      { signal: AbortSignal.timeout(8000) }
+      { signal: AbortSignal.timeout(timeoutMs) }
     );
     if (!res.ok) return null;
     const text = (await res.text()).trim();
@@ -547,16 +589,16 @@ export async function askBotAI(
       useSearch: /\b(leo|today|news|habari|current|price|bei|weather|hali ya hewa|score|match|mechi|tiktok|instagram|youtube|github)\b/i.test(
         trimmed
       ),
-      timeoutMs: 18_000,
+      timeoutMs: 8_000,
     });
     if (gemReply?.text) return { text: gemReply.text };
   }
 
-  const silaReply = await askSilaAI(trimmed);
-  if (silaReply) return { text: silaReply };
-
-  const freeReply = await askFreeAIFallback(trimmed, sys);
-  if (freeReply) return { text: freeReply };
+  const fastFallback = await raceFastestNonNull([
+    askFreeAIFallback(trimmed, sys, 4500),
+    askSilaAI(trimmed, 4000),
+  ]);
+  if (fastFallback) return { text: fastFallback };
 
   return {
     text: `Samahani, seva ya ${CHATBOT_NAME} iko busy kwa muda. Tafadhali jaribu tena baada ya sekunde chache.`,
@@ -573,95 +615,105 @@ const chatbotHistory = new Map<string, ChatTurn[]>();
 export async function askChatbotReply(
   chatKey: string,
   userMessage: string,
-  botName: string,
-  media?: MediaAttachment
+  botName: string
 ): Promise<BotAIResult | null> {
   const trimmed = userMessage.trim();
-  if (!trimmed && !media) return null;
+  if (!trimmed) return null;
 
-  if (trimmed && isOwnerNumberQuestion(trimmed)) {
+  if (isOwnerNumberQuestion(trimmed)) {
     return {
       text: `Namba rasmi ya *${CHATBOT_NAME}* (*${CHATBOT_TEAM}*) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}`,
     };
   }
 
-  if (trimmed && isCreatorIdentityQuestion(trimmed)) {
+  if (isCreatorIdentityQuestion(trimmed)) {
     return {
-      text: `Mimi ni *${CHATBOT_NAME}*, msaidizi wa *${CHATBOT_TEAM}*! 🤖✨\nNinaweza kuchunguza picha, kutengeneza picha, kuangalia video na account za mitandao, na kujibu SMS zote. Uliza chochote!`,
+      text: `Mimi ni *${CHATBOT_NAME}*, msaidizi wa *${CHATBOT_TEAM}*! 🤖⚡\nNaongea na kujibu SMS zote kwa haraka. Uliza chochote!`,
     };
   }
 
+  const quickGreeting = matchQuickGreeting(trimmed);
+  if (quickGreeting) {
+    return { text: quickGreeting };
+  }
+
   const history = chatbotHistory.get(chatKey) || [];
-  const recent = history.slice(-6);
+  const recent = history.slice(-4);
   const saveTurn = (userText: string, replyText: string) => {
     const updated: ChatTurn[] = [
       ...recent,
-      { role: 'user', text: userText.slice(0, 400) },
-      { role: 'model', text: replyText.slice(0, 600) },
+      { role: 'user', text: userText.slice(0, 300) },
+      { role: 'model', text: replyText.slice(0, 400) },
     ];
-    chatbotHistory.set(chatKey, updated.slice(-8));
+    chatbotHistory.set(chatKey, updated.slice(-4));
     if (chatbotHistory.size > 200) {
       const oldest = chatbotHistory.keys().next().value;
       if (oldest) chatbotHistory.delete(oldest);
     }
   };
 
-  // 1) Multimodal Inspection: Photo / Video / Voice Note
-  if (media) {
-    const replyText = await inspectMediaWithGemini(media, trimmed, botName);
-    saveTurn(trimmed || `[${media.kind}]`, replyText);
-    return { text: replyText };
-  }
-
-  // 2) Image Generation Request
-  const imageGenPrompt = extractImageGenerationPrompt(trimmed);
-  if (imageGenPrompt) {
-    const genRes = await generateBotImage(imageGenPrompt);
-    saveTurn(trimmed, genRes.text);
-    return genRes;
-  }
-
-  // 3) Social Media Account / Video Link Inspection
-  if (isSocialOrVideoAccountQuery(trimmed)) {
-    const socialReply = await inspectSocialOrWebWithGemini(trimmed, botName);
-    if (socialReply) {
-      saveTurn(trimmed, socialReply);
-      return { text: socialReply };
-    }
-  }
-
-  // 4) Standard Multi-Turn Chat as NYONI-TECH (NYONI-TECH TEAM)
+  // Ultra-fast text-only SMS chat (~1s target using Gemini Flash Lite + cancelled hedge fallback)
   const sys = buildChatbotSystemInstruction(botName);
   const contextInput = recent.length
     ? `${recent.map((t) => `${t.role === 'user' ? 'User' : CHATBOT_NAME}: ${t.text}`).join('\n')}\nUser: ${trimmed}`
     : trimmed;
 
   const client = getGeminiClient();
-  if (client) {
-    const gemReply = await callGeminiInteraction(client, contextInput, sys, {
-      useSearch: /https?:\/\//i.test(trimmed) || /\b(leo|today|news|habari|current|price|bei|weather|mechi|score)\b/i.test(trimmed),
-      useUrlContext: /https?:\/\//i.test(trimmed),
-      timeoutMs: 18_000,
-    });
-    if (gemReply?.text) {
-      saveTurn(trimmed, gemReply.text);
-      return { text: gemReply.text };
+  let geminiDone = false;
+  let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const askFastGemini = async (): Promise<string | null> => {
+    if (!client) return null;
+    try {
+      const interaction = await withTimeout(
+        client.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          input: contextInput,
+          system_instruction: sys,
+          generation_config: { max_output_tokens: 180 },
+          store: false,
+        } as never),
+        6500,
+        'gemini-3.5-flash-lite'
+      );
+      const out = interaction.output_text?.trim();
+      return out ? brandReplyAsNyoniTech(out) : null;
+    } catch {
+      return null;
+    } finally {
+      geminiDone = true;
+      if (hedgeTimer) clearTimeout(hedgeTimer);
     }
+  };
+
+  let fastReply: string | null = null;
+  if (client) {
+    // Only trigger keyless fallbacks if Gemini takes longer than 1600ms (avoids Pollinations 45s IP limit)
+    const delayedFallback = new Promise<string | null>((resolve) => {
+      hedgeTimer = setTimeout(() => {
+        if (geminiDone) {
+          resolve(null);
+          return;
+        }
+        void raceFastestNonNull([
+          askFreeAIFallback(contextInput, sys, 4500),
+          askSilaAI(recent.length ? `You are ${CHATBOT_NAME}, assistant of ${CHATBOT_TEAM}.\n${contextInput}` : trimmed, 4500),
+        ]).then(resolve);
+      }, 1600);
+      hedgeTimer.unref?.();
+    });
+    fastReply = await raceFastestNonNull([askFastGemini(), delayedFallback]);
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+  } else {
+    fastReply = await raceFastestNonNull([
+      askFreeAIFallback(contextInput, sys, 4500),
+      askSilaAI(recent.length ? `You are ${CHATBOT_NAME}, assistant of ${CHATBOT_TEAM}.\n${contextInput}` : trimmed, 4500),
+    ]);
   }
 
-  const silaPrompt = recent.length
-    ? `You are ${CHATBOT_NAME}, assistant of ${CHATBOT_TEAM}.\n${contextInput}`
-    : trimmed;
-  const silaReply = await askSilaAI(silaPrompt);
-  if (silaReply) {
-    saveTurn(trimmed, silaReply);
-    return { text: silaReply };
-  }
-
-  const freeReply = await askFreeAIFallback(contextInput, sys);
-  if (freeReply) {
-    saveTurn(trimmed, freeReply);
-    return { text: freeReply };
+  if (fastReply) {
+    saveTurn(trimmed, fastReply);
+    return { text: fastReply };
   }
 
   return null;

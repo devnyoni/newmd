@@ -1369,13 +1369,9 @@ class BotManager {
   }
 
   async restoreAllSessions() {
-    const rawSessionVars = [
-      process.env.SESSION_ID,
-      process.env.SESSION_ID_2,
-      process.env.SESSION_ID_3,
-    ]
-      .filter((v): v is string => Boolean(v && v.trim().length > 20))
-      .flatMap((v) => v.split(/[\n,;]+/))
+    const rawSessionVars = Object.entries(process.env)
+      .filter(([key, val]) => /^SESSION_ID(?:S|_\d+)?$/i.test(key) && Boolean(val && val.trim().length > 20))
+      .flatMap(([, val]) => (val || '').split(/[\n,;]+/))
       .map((s) => s.trim())
       .filter((s) => s.length > 20);
 

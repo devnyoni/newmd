@@ -1953,7 +1953,7 @@ export async function runCoreCommand(params: {
             ? [
                 `🤖 *${CHATBOT_NAME} (${CHATBOT_TEAM}) — Chatbot ON!*`,
                 `• Mode: *${allGroupsMode ? 'ALL SMS (DM + Kila SMS kwenye Group)' : 'ALL DMs + Mentions/Replies/NYONI-TECH kwenye Magroup'}*`,
-                `• Uwezo: Kuchunguza picha 🖼️, kutengeneza picha 🎨, kuangalia video 🎬, kukagua account za mitandao 🔎, na kujibu SMS zote 💬.`,
+                `• Kasi: *Fast Text SMS (~1s)* ⚡ (SMS pekee bila kuchelewa).`,
                 ``,
                 `_Badili mode:_ *${p}chatbot all* | *${p}chatbot smart* | *${p}chatbot off*`,
               ].join('\n')
@@ -2240,24 +2240,35 @@ export async function runCoreCommand(params: {
     return { text: buildActiveListResult(active, settings).text };
   }
 
-  // --- LIVE AUTO-UPDATE & DYNAMIC CUSTOM COMMANDS (NO REDEPLOY NEEDED) ---
+  // --- LIVE GITHUB & PLUGIN AUTO-UPDATE (NO REDEPLOY NEEDED, 0 BOTS DISCONNECTED) ---
   if (cmd === 'update') {
     if (!isOwner) return { text: `🔒 *Owner Only:* Only the bot owner can trigger live updates.` };
     const status = await autoUpdater.runUpdate(rawArgs || undefined);
+    const activeOnline = getActiveSessions ? getActiveSessions().length : 0;
+    const sync = status.sync;
+    const changedFiles = sync
+      ? [...sync.addedPlugins.map((f) => `+ ${f}`), ...sync.updatedPlugins.map((f) => `~ ${f}`)].slice(0, 8)
+      : [];
+
     return {
       text: [
         `╔══════════════════════════╗`,
-        `║  🔄 *LIVE AUTO-UPDATE* 🔄  ║`,
+        `║  🔄 *LIVE GITHUB UPDATE* 🔄 ║`,
         `╠══════════════════════════╣`,
-        `║ ◈ *Version:* v${status.version}`,
+        `║ ◈ *Repo:* ${sync?.repo || 'devnyoni/newmd'}`,
+        sync?.commitSha ? `║ ◈ *Commit:* ${sync.branch}@${sync.commitSha}` : `║ ◈ *Version:* v${status.version}`,
+        `║ ◈ *Plugins Active:* ${status.pluginCount}`,
         `║ ◈ *Custom Cmds:* ${status.customCount}`,
         `║ ◈ *Total Cmds:* ${status.totalCommands}`,
-        `║ ◈ *Hot Watch:* ${status.watching ? 'Active ✓' : 'Standby'}`,
-        `║ ◈ *Remote Sync:* ${status.remoteUrlConfigured ? 'Connected ✓' : 'Local Mode'}`,
+        `║ ◈ *Online Bots:* ${activeOnline} (No drop ✓)`,
         `╚══════════════════════════╝`,
+        sync?.commitMessage ? `📝 *Latest:* _${sync.commitMessage}_` : '',
+        changedFiles.length ? `\n📦 *Updated Plugins:*\n${changedFiles.join('\n')}` : '',
         ``,
-        `✅ ${status.message}`,
-      ].join('\n'),
+        `${sync?.ok === false ? '⚠️' : '✅'} ${status.message}`,
+      ]
+        .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+        .join('\n'),
     };
   }
 
@@ -3200,11 +3211,7 @@ export async function handleWhatsAppMessage(params: {
     }
   }
 
-  const rawMsgContent = normalizeMessageContent(msg.message) || unwrapMessage(msg.message);
-  const hasDirectChatbotMedia = Boolean(
-    rawMsgContent?.imageMessage || rawMsgContent?.videoMessage || rawMsgContent?.audioMessage
-  );
-  if (!text && !(settings.chatbot && hasDirectChatbotMedia)) return;
+  if (!text) return;
 
   // Defensive Group Security guard (.gcsecurity): activity tracking, anti-spam flood, link guard, warnings & admin alerts
   if (isGroupChat) {
@@ -3335,7 +3342,7 @@ export async function handleWhatsAppMessage(params: {
       }
     }
 
-    // Live AI Chatbot mode (NYONI-TECH, msaidizi wa NYONI-TECH TEAM) — replies to all SMS/images/videos/social links
+    // Live AI Chatbot mode (NYONI-TECH, msaidizi wa NYONI-TECH TEAM) — ultra-fast text SMS only (~1s)
     const remoteNumClean = remoteJid.split('@')[0].split(':')[0];
     const isSelfChat = Boolean(
       remoteNumClean &&
@@ -3348,96 +3355,40 @@ export async function handleWhatsAppMessage(params: {
       !remoteJid.endsWith('@newsletter') &&
       (!msg.key.fromMe || isSelfChat) &&
       !text.startsWith('🤖 *') &&
-      (!text || !isRecentChatbotText(sessionPhone, remoteJid, text))
+      !isRecentChatbotText(sessionPhone, remoteJid, text)
     ) {
       const isGroup = remoteJid.endsWith('@g.us');
-      const ctx = getQuotedContext(msg);
+      const ctx = isGroup ? getQuotedContext(msg) : null;
       const mentionedJids = ctx?.mentionedJid || [];
-      const botMentioned =
-        (Boolean(ownBotNumber) && mentionedJids.some((j) => j.includes(ownBotNumber))) ||
-        (Boolean(ownBotLidNumber) && mentionedJids.some((j) => j.includes(ownBotLidNumber))) ||
-        mentionedJids.some((j) => j.includes(sessionPhone)) ||
-        (Boolean(ctx?.participant) &&
-          (ctx!.participant!.includes(sessionPhone) ||
-            (Boolean(ownBotNumber) && ctx!.participant!.includes(ownBotNumber)) ||
-            (Boolean(ownBotLidNumber) && ctx!.participant!.includes(ownBotLidNumber)))) ||
-        /\bnyoni[\s-]*tech\b|\bnyoni\b/i.test(text);
+      const botMentioned = isGroup
+        ? Boolean(ctx?.stanzaId && botSentMessageIds.has(ctx.stanzaId)) ||
+          (Boolean(ownBotNumber) && mentionedJids.some((j) => j.includes(ownBotNumber))) ||
+          (Boolean(ownBotLidNumber) && mentionedJids.some((j) => j.includes(ownBotLidNumber))) ||
+          mentionedJids.some((j) => j.includes(sessionPhone)) ||
+          (Boolean(ctx?.participant) &&
+            (ctx!.participant!.includes(sessionPhone) ||
+              (Boolean(ownBotNumber) && ctx!.participant!.includes(ownBotNumber)) ||
+              (Boolean(ownBotLidNumber) && ctx!.participant!.includes(ownBotLidNumber)))) ||
+          /\bnyoni[\s-]*tech\b|\bnyoni\b|\bxero\b/i.test(text)
+        : true;
 
       if (!isGroup || botMentioned || Boolean(settings.chatbotAll)) {
         try {
           if (!settings.offline) {
             void sendChatPresenceSafe(sock, 'composing', remoteJid, senderAlt);
           }
-
-          const chatQuotedInfo = buildQuotedWAMessage(msg, remoteJid);
-          let attachedMedia: MediaAttachment | undefined;
-          if (hasDirectChatbotMedia || chatQuotedInfo) {
-            const mediaSrc = await resolveMediaSource(
-              msg,
-              chatQuotedInfo,
-              sessionPhone,
-              remoteJid,
-              getStoredMessage
-            );
-            if (mediaSrc) {
-              const qc = mediaSrc.content;
-              let kind: MediaAttachment['kind'] | null = null;
-              let mimeType = 'image/jpeg';
-              let declaredLen = 0;
-              if (qc.imageMessage) {
-                kind = 'image';
-                mimeType = qc.imageMessage.mimetype || 'image/jpeg';
-                declaredLen = Number(qc.imageMessage.fileLength || 0);
-              } else if (qc.videoMessage) {
-                kind = 'video';
-                mimeType = qc.videoMessage.mimetype || 'video/mp4';
-                declaredLen = Number(qc.videoMessage.fileLength || 0);
-              } else if (qc.audioMessage) {
-                kind = 'audio';
-                mimeType = qc.audioMessage.mimetype || 'audio/ogg';
-                declaredLen = Number(qc.audioMessage.fileLength || 0);
-              }
-
-              if (kind) {
-                if (declaredLen > 25 * 1024 * 1024) {
-                  const errSent = await sock.sendMessage(
-                    remoteJid,
-                    {
-                      text: `⚠️ Samahani, faili hilo ni kubwa mno (>25MB). Tuma video fupi kidogo ili *${CHATBOT_NAME}* iweze kuiangalia.`,
-                      linkPreview: null,
-                    },
-                    { quoted: msg }
-                  );
-                  rememberBotSentId(errSent?.key?.id);
-                  return;
-                }
-                const buf = await downloadAnyMediaBuffer(sock, mediaSrc.sourceMsg, qc).catch(() => null);
-                if (buf && buf.length > 0 && buf.length <= 25 * 1024 * 1024) {
-                  attachedMedia = { buffer: buf, mimeType, kind };
-                }
-              }
-            }
-          }
-
           const reply = await askChatbotReply(
             `${sessionPhone}:${remoteJid}`,
             text,
-            settings.botName,
-            attachedMedia
+            settings.botName
           );
-          if (reply && (reply.imageBuffer || (reply.text && reply.text.trim() !== text.trim()))) {
-            if (reply.text) rememberChatbotText(sessionPhone, remoteJid, reply.text);
-            const sentChat = reply.imageBuffer
-              ? await sock.sendMessage(
-                  remoteJid,
-                  { image: reply.imageBuffer, caption: reply.text, linkPreview: null },
-                  { quoted: msg }
-                )
-              : await sock.sendMessage(
-                  remoteJid,
-                  { text: reply.text, linkPreview: null },
-                  { quoted: msg }
-                );
+          if (reply?.text && reply.text.trim() !== text.trim()) {
+            rememberChatbotText(sessionPhone, remoteJid, reply.text);
+            const sentChat = await sock.sendMessage(
+              remoteJid,
+              { text: reply.text, linkPreview: null },
+              { quoted: msg }
+            );
             rememberBotSentId(sentChat?.key?.id);
           }
         } catch (err: unknown) {

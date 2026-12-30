@@ -25,5 +25,7 @@ services:
         sync: false
       - key: MAX_SESSIONS_PER_NODE
         value: "100"
+      - key: GITHUB_UPDATE_REPO
+        value: https://github.com/devnyoni/newmd
       - key: BOT_SERVERS
         sync: false

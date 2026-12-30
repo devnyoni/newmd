@@ -6,6 +6,9 @@ import {
   formatRuntime,
   syncCustomCommandNames,
 } from '../shared/botData.ts';
+import { pluginLoader } from './pluginLoader.ts';
+
+export const DEFAULT_GITHUB_UPDATE_REPO = 'https://github.com/devnyoni/newmd';
 
 export interface DynamicCommandDef {
   name: string;
@@ -25,10 +28,30 @@ interface DynamicCommandFile {
   commands: DynamicCommandDef[];
 }
 
+export interface GitHubSyncResult {
+  ok: boolean;
+  repo: string;
+  branch: string;
+  commitSha: string;
+  commitMessage: string;
+  addedPlugins: string[];
+  updatedPlugins: string[];
+  unchangedPlugins: number;
+  remoteCustomAdded: number;
+  remoteCustomUpdated: number;
+  loadedPlugins: number;
+  totalCommands: number;
+  message: string;
+}
+
 export interface AutoUpdateStatus {
   version: string;
   customCount: number;
+  pluginCount: number;
   totalCommands: number;
+  githubRepo: string;
+  lastCommitSha: string | null;
+  lastCommitMessage: string | null;
   remoteUrlConfigured: boolean;
   lastCheckedAt: string | null;
   lastUpdatedAt: string | null;
@@ -37,14 +60,19 @@ export interface AutoUpdateStatus {
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
+const PLUGINS_DIR = path.resolve(process.cwd(), 'plugins');
 const COMMANDS_FILE = path.join(DATA_DIR, 'custom-commands.json');
 const REMOTE_POLL_MS = 5 * 60_000;
 
-function atomicWriteJson(filePath: string, payload: unknown): void {
+function atomicWriteFileSync(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
+  const tmp = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf-8');
   fs.renameSync(tmp, filePath);
+}
+
+function atomicWriteJson(filePath: string, payload: unknown): void {
+  atomicWriteFileSync(filePath, JSON.stringify(payload, null, 2));
 }
 
 function normalizeCmdName(raw: string): string {
@@ -69,9 +97,39 @@ function safeMediaUrl(url: unknown): string | undefined {
   return /^https?:\/\/\S+$/i.test(trimmed) ? trimmed : undefined;
 }
 
+function parseGitHubRepoSpec(rawInput?: string): { owner: string; repo: string; branch?: string } | null {
+  const input = (rawInput || process.env.GITHUB_UPDATE_REPO || DEFAULT_GITHUB_UPDATE_REPO).trim();
+  if (!input) return null;
+
+  const fullUrlMatch = input.match(
+    /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/tree\/([^/#?\s]+))?(?:[#?].*)?\/?$/i
+  );
+  if (fullUrlMatch) {
+    return {
+      owner: fullUrlMatch[1],
+      repo: fullUrlMatch[2],
+      branch: fullUrlMatch[3],
+    };
+  }
+
+  const slugMatch = input.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:#([^/\s]+))?$/);
+  if (slugMatch) {
+    return {
+      owner: slugMatch[1],
+      repo: slugMatch[2],
+      branch: slugMatch[3],
+    };
+  }
+
+  return null;
+}
+
 class AutoUpdateManager {
   private commands = new Map<string, DynamicCommandDef>();
   private version = '1.0.0';
+  private githubRepo = DEFAULT_GITHUB_UPDATE_REPO;
+  private lastCommitSha: string | null = null;
+  private lastCommitMessage: string | null = null;
   private lastCheckedAt: string | null = null;
   private lastUpdatedAt: string | null = null;
   private lastResult = 'Initialized';
@@ -80,9 +138,13 @@ class AutoUpdateManager {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private onLog: (msg: string) => void = () => {};
   private started = false;
+  private activeGitHubSync: Promise<GitHubSyncResult> | null = null;
 
   start(onLog?: (msg: string) => void): void {
     if (onLog) this.onLog = onLog;
+    if (process.env.GITHUB_UPDATE_REPO?.trim()) {
+      this.githubRepo = process.env.GITHUB_UPDATE_REPO.trim();
+    }
     if (this.started) return;
     this.started = true;
 
@@ -174,7 +236,6 @@ class AutoUpdateManager {
       const list = Array.isArray(parsed.commands) ? parsed.commands : [];
       const next = new Map<string, DynamicCommandDef>();
 
-      // Preserve previously synced remote commands if not overwritten locally
       for (const [k, v] of this.commands.entries()) {
         if (v.source === 'remote') next.set(k, v);
       }
@@ -214,6 +275,40 @@ class AutoUpdateManager {
     }
   }
 
+  private mergeRemoteCommandItems(items: unknown[], remoteVersion?: string): { added: number; updated: number } {
+    let added = 0;
+    let updated = 0;
+
+    for (const item of items) {
+      if (!isValidCmdDef(item)) continue;
+      const name = normalizeCmdName(item.name);
+      const existed = this.commands.has(name);
+      this.commands.set(name, {
+        name,
+        description: typeof item.description === 'string' ? item.description.trim() : undefined,
+        reply: typeof item.reply === 'string' ? item.reply : '',
+        replies: Array.isArray(item.replies)
+          ? item.replies.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+          : undefined,
+        imageUrl: safeMediaUrl(item.imageUrl),
+        videoUrl: safeMediaUrl(item.videoUrl),
+        audioUrl: safeMediaUrl(item.audioUrl),
+        addedAt: new Date().toISOString(),
+        source: 'remote',
+      });
+      if (existed) updated += 1;
+      else added += 1;
+    }
+
+    if (typeof remoteVersion === 'string' && remoteVersion.trim()) {
+      this.version = remoteVersion.trim();
+    }
+
+    syncCustomCommandNames([...this.commands.keys()]);
+    this.persistLocalFile();
+    return { added, updated };
+  }
+
   async checkRemoteManifest(manifestUrl: string): Promise<{ added: number; updated: number; ok: boolean; message: string }> {
     this.lastCheckedAt = new Date().toISOString();
     if (!/^https?:\/\/\S+$/i.test(manifestUrl.trim())) {
@@ -224,7 +319,7 @@ class AutoUpdateManager {
 
     try {
       const res = await fetch(manifestUrl.trim(), {
-        headers: { 'User-Agent': 'XERO-MD-AutoUpdater/7.0' },
+        headers: { 'User-Agent': 'NYONI-TECH-AutoUpdater/7.0' },
         signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) {
@@ -238,36 +333,8 @@ class AutoUpdateManager {
         commands?: unknown[];
       };
       const items = Array.isArray(data.commands) ? data.commands : [];
-      let added = 0;
-      let updated = 0;
+      const { added, updated } = this.mergeRemoteCommandItems(items, data.version);
 
-      for (const item of items) {
-        if (!isValidCmdDef(item)) continue;
-        const name = normalizeCmdName(item.name);
-        const existed = this.commands.has(name);
-        this.commands.set(name, {
-          name,
-          description: typeof item.description === 'string' ? item.description.trim() : undefined,
-          reply: typeof item.reply === 'string' ? item.reply : '',
-          replies: Array.isArray(item.replies)
-            ? item.replies.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
-            : undefined,
-          imageUrl: safeMediaUrl(item.imageUrl),
-          videoUrl: safeMediaUrl(item.videoUrl),
-          audioUrl: safeMediaUrl(item.audioUrl),
-          addedAt: new Date().toISOString(),
-          source: 'remote',
-        });
-        if (existed) updated += 1;
-        else added += 1;
-      }
-
-      if (typeof data.version === 'string' && data.version.trim()) {
-        this.version = data.version.trim();
-      }
-
-      syncCustomCommandNames([...this.commands.keys()]);
-      this.persistLocalFile();
       this.lastUpdatedAt = new Date().toISOString();
       const msg = `Synced v${this.version}: +${added} new, ${updated} updated (total ${BOT_CONFIG.totalCommands}).`;
       this.lastResult = msg;
@@ -282,18 +349,266 @@ class AutoUpdateManager {
     }
   }
 
-  async runUpdate(customUrl?: string): Promise<AutoUpdateStatus & { message: string }> {
+  async syncFromGitHubRepo(repoInput?: string): Promise<GitHubSyncResult> {
+    if (this.activeGitHubSync) {
+      return this.activeGitHubSync;
+    }
+
+    this.activeGitHubSync = this._syncFromGitHubRepoInternal(repoInput).finally(() => {
+      this.activeGitHubSync = null;
+    });
+    return this.activeGitHubSync;
+  }
+
+  private async _syncFromGitHubRepoInternal(repoInput?: string): Promise<GitHubSyncResult> {
+    this.lastCheckedAt = new Date().toISOString();
+    const spec = parseGitHubRepoSpec(repoInput);
+    if (!spec) {
+      const msg = `Invalid GitHub repo format. Example: ${DEFAULT_GITHUB_UPDATE_REPO}`;
+      this.lastResult = msg;
+      return {
+        ok: false,
+        repo: repoInput || this.githubRepo,
+        branch: 'main',
+        commitSha: '',
+        commitMessage: '',
+        addedPlugins: [],
+        updatedPlugins: [],
+        unchangedPlugins: 0,
+        remoteCustomAdded: 0,
+        remoteCustomUpdated: 0,
+        loadedPlugins: pluginLoader.listPlugins().length,
+        totalCommands: BOT_CONFIG.totalCommands,
+        message: msg,
+      };
+    }
+
+    const repoSlug = `${spec.owner}/${spec.repo}`;
+    const repoUrl = `https://github.com/${repoSlug}`;
+    const ghHeaders: Record<string, string> = {
+      'User-Agent': 'NYONI-TECH-AutoUpdater/7.0',
+      Accept: 'application/vnd.github+json',
+    };
+    if (process.env.GITHUB_TOKEN?.trim()) {
+      ghHeaders.Authorization = `Bearer ${process.env.GITHUB_TOKEN.trim()}`;
+    }
+
+    try {
+      let branch = spec.branch;
+      if (!branch) {
+        const repoRes = await fetch(`https://api.github.com/repos/${repoSlug}`, {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!repoRes.ok) {
+          throw new Error(`GitHub repo lookup failed (HTTP ${repoRes.status})`);
+        }
+        const repoData = (await repoRes.json()) as { default_branch?: string };
+        branch = repoData.default_branch || 'main';
+      }
+
+      // Fetch exact commit SHA + commit message so raw file downloads bypass branch CDN caching
+      let commitSha = branch;
+      let shortSha = branch;
+      let commitMessage = 'Latest commit';
+      try {
+        const commitRes = await fetch(
+          `https://api.github.com/repos/${repoSlug}/commits/${encodeURIComponent(branch)}`,
+          { headers: ghHeaders, signal: AbortSignal.timeout(8000) }
+        );
+        if (commitRes.ok) {
+          const commitData = (await commitRes.json()) as {
+            sha?: string;
+            commit?: { message?: string };
+          };
+          if (commitData.sha) {
+            commitSha = commitData.sha;
+            shortSha = commitData.sha.slice(0, 7);
+          }
+          if (commitData.commit?.message) {
+            commitMessage = commitData.commit.message.split('\n')[0].trim().slice(0, 90);
+          }
+        }
+      } catch {
+        // Fallback to branch name if commit metadata lookup fails
+      }
+
+      const treeRes = await fetch(
+        `https://api.github.com/repos/${repoSlug}/git/trees/${encodeURIComponent(commitSha)}?recursive=1`,
+        { headers: ghHeaders, signal: AbortSignal.timeout(10000) }
+      );
+      if (!treeRes.ok) {
+        throw new Error(`GitHub tree fetch failed (HTTP ${treeRes.status})`);
+      }
+
+      const treeData = (await treeRes.json()) as {
+        tree?: Array<{ path?: string; type?: string; sha?: string }>;
+      };
+      const blobs = (treeData.tree || []).filter((entry) => entry.type === 'blob' && typeof entry.path === 'string');
+
+      const pluginEntries = blobs.filter((entry) => {
+        const p = entry.path!;
+        if (!p.startsWith('plugins/')) return false;
+        const rel = p.slice('plugins/'.length);
+        if (!rel || rel.includes('..') || path.isAbsolute(rel)) return false;
+        return /\.(mjs|js|cjs)$/i.test(rel);
+      });
+
+      fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+      const addedPlugins: string[] = [];
+      const updatedPlugins: string[] = [];
+      let unchangedPlugins = 0;
+
+      // Download plugins in small concurrent batches (never touching sessions/)
+      const batchSize = 6;
+      for (let i = 0; i < pluginEntries.length; i += batchSize) {
+        const batch = pluginEntries.slice(i, i + batchSize);
+        await Promise.all(
+          batch.map(async (entry) => {
+            const rel = entry.path!.slice('plugins/'.length);
+            const targetPath = path.resolve(PLUGINS_DIR, rel);
+            if (!targetPath.startsWith(PLUGINS_DIR + path.sep)) return;
+
+            const rawUrl = `https://raw.githubusercontent.com/${repoSlug}/${encodeURIComponent(commitSha)}/${entry.path}`;
+            const fileRes = await fetch(rawUrl, {
+              headers: { 'User-Agent': 'NYONI-TECH-AutoUpdater/7.0' },
+              signal: AbortSignal.timeout(9000),
+            });
+            if (!fileRes.ok) return;
+            const remoteCode = await fileRes.text();
+
+            const existed = fs.existsSync(targetPath);
+            if (existed) {
+              const localCode = fs.readFileSync(targetPath, 'utf-8');
+              if (localCode === remoteCode) {
+                unchangedPlugins += 1;
+                return;
+              }
+              atomicWriteFileSync(targetPath, remoteCode);
+              updatedPlugins.push(rel);
+            } else {
+              atomicWriteFileSync(targetPath, remoteCode);
+              addedPlugins.push(rel);
+            }
+          })
+        );
+      }
+
+      // Sync remote data/custom-commands.json if present in the repo
+      let remoteCustomAdded = 0;
+      let remoteCustomUpdated = 0;
+      const hasCustomCmds = blobs.some((b) => b.path === 'data/custom-commands.json');
+      if (hasCustomCmds) {
+        try {
+          const customUrl = `https://raw.githubusercontent.com/${repoSlug}/${encodeURIComponent(commitSha)}/data/custom-commands.json`;
+          const customRes = await fetch(customUrl, {
+            headers: { 'User-Agent': 'NYONI-TECH-AutoUpdater/7.0' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (customRes.ok) {
+            const parsed = (await customRes.json()) as { version?: string; commands?: unknown[] };
+            if (Array.isArray(parsed.commands)) {
+              const merged = this.mergeRemoteCommandItems(parsed.commands, parsed.version);
+              remoteCustomAdded = merged.added;
+              remoteCustomUpdated = merged.updated;
+            }
+          }
+        } catch {
+          // ignore custom-commands sync hiccup
+        }
+      }
+
+      this.loadLocalFile(false);
+      const reloadRes = await pluginLoader.reload();
+
+      this.githubRepo = repoUrl;
+      this.lastCommitSha = shortSha;
+      this.lastCommitMessage = commitMessage;
+      this.lastUpdatedAt = new Date().toISOString();
+
+      const msg =
+        `GitHub live update complete (${repoSlug}@${shortSha}): ` +
+        `+${addedPlugins.length} new plugin(s), ${updatedPlugins.length} updated plugin(s), ` +
+        `${BOT_CONFIG.totalCommands} commands active — 0 sessions disconnected!`;
+      this.lastResult = msg;
+      this.onLog(`[GitHubUpdate] ${msg}`);
+
+      return {
+        ok: true,
+        repo: repoSlug,
+        branch,
+        commitSha: shortSha,
+        commitMessage,
+        addedPlugins,
+        updatedPlugins,
+        unchangedPlugins,
+        remoteCustomAdded,
+        remoteCustomUpdated,
+        loadedPlugins: reloadRes.loaded,
+        totalCommands: BOT_CONFIG.totalCommands,
+        message: msg,
+      };
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const msg = `GitHub update failed (${repoSlug}): ${errMsg}`;
+      this.lastResult = msg;
+      this.onLog(`[GitHubUpdate] ${msg}`);
+      return {
+        ok: false,
+        repo: repoSlug,
+        branch: spec.branch || 'main',
+        commitSha: '',
+        commitMessage: '',
+        addedPlugins: [],
+        updatedPlugins: [],
+        unchangedPlugins: 0,
+        remoteCustomAdded: 0,
+        remoteCustomUpdated: 0,
+        loadedPlugins: pluginLoader.listPlugins().length,
+        totalCommands: BOT_CONFIG.totalCommands,
+        message: msg,
+      };
+    }
+  }
+
+  async runUpdate(customUrlOrRepo?: string): Promise<AutoUpdateStatus & { message: string; sync?: GitHubSyncResult }> {
     this.loadLocalFile(false);
     this.lastCheckedAt = new Date().toISOString();
-    const url = customUrl?.trim() || process.env.UPDATE_MANIFEST_URL?.trim();
-    if (url) {
-      const remote = await this.checkRemoteManifest(url);
+    const arg = customUrlOrRepo?.trim();
+
+    if (arg && arg.toLowerCase() === 'local') {
+      const reloadRes = await pluginLoader.reload();
+      const msg = `Local hot-reload complete — ${reloadRes.loaded} plugin(s), ${this.commands.size} custom command(s), ${BOT_CONFIG.totalCommands} total commands. Zero downtime!`;
+      this.lastResult = msg;
+      this.onLog(`[AutoUpdate] ${msg}`);
+      return { ...this.getStatus(), message: msg };
+    }
+
+    // If user passes a non-GitHub JSON manifest URL, fetch it directly + reload plugins
+    const looksLikeJsonManifest =
+      Boolean(arg) &&
+      /^https?:\/\//i.test(arg!) &&
+      !/github\.com/i.test(arg!);
+
+    if (looksLikeJsonManifest) {
+      const remote = await this.checkRemoteManifest(arg!);
+      await pluginLoader.reload();
       return { ...this.getStatus(), message: remote.message };
     }
-    const msg = `Local hot-reload complete — ${this.commands.size} custom command(s) active, ${BOT_CONFIG.totalCommands} total commands. Zero downtime!`;
-    this.lastResult = msg;
-    this.onLog(`[AutoUpdate] ${msg}`);
-    return { ...this.getStatus(), message: msg };
+
+    // Otherwise sync live from GitHub repository (defaults to https://github.com/devnyoni/newmd)
+    const sync = await this.syncFromGitHubRepo(arg);
+
+    // Also pull UPDATE_MANIFEST_URL if configured
+    if (process.env.UPDATE_MANIFEST_URL?.trim()) {
+      await this.checkRemoteManifest(process.env.UPDATE_MANIFEST_URL.trim());
+    }
+
+    return {
+      ...this.getStatus(),
+      message: sync.message,
+      sync,
+    };
   }
 
   addCommand(def: {
@@ -351,8 +666,12 @@ class AutoUpdateManager {
     return {
       version: this.version,
       customCount: this.commands.size,
+      pluginCount: pluginLoader.listPlugins().length,
       totalCommands: BOT_CONFIG.totalCommands,
-      remoteUrlConfigured: Boolean(process.env.UPDATE_MANIFEST_URL),
+      githubRepo: this.githubRepo,
+      lastCommitSha: this.lastCommitSha,
+      lastCommitMessage: this.lastCommitMessage,
+      remoteUrlConfigured: true,
       lastCheckedAt: this.lastCheckedAt,
       lastUpdatedAt: this.lastUpdatedAt,
       watching: Boolean(this.watcher),

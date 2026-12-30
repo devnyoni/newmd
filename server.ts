@@ -314,6 +314,17 @@ async function startServer() {
     });
   });
 
+  // Trigger live GitHub update without restarting server or dropping sessions
+  app.post('/api/auto-update', async (req, res) => {
+    try {
+      const target = typeof req.body?.repo === 'string' ? req.body.repo : undefined;
+      const status = await autoUpdater.runUpdate(target);
+      res.json({ ok: status.sync?.ok !== false, status, commands: autoUpdater.listCommands() });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // Standalone command plugins endpoint (/plugins/*.mjs)
   app.get('/api/plugins', (_req, res) => {
     res.json({
