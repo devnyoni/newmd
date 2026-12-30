@@ -1,4 +1,3 @@
-
 // plugins/times.js
 // Command: .times — kutuma ujumbe mara kadhaa (kwa njia salama)
 // Kategoria: setting (imewekwa ndani ya handler.tags)
