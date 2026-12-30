@@ -2,6 +2,9 @@ import { GoogleGenAI } from '@google/genai';
 
 const SILA_AI_ENDPOINT = 'https://api.silatech.site/ai/aiserv?prompt=';
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '255610209120').replace(/\D/g, '') || '255610209120';
+const CHANNEL_URL =
+  (process.env.CHANNEL_URL || 'https://whatsapp.com/channel/0029VbAffhD2ZjChG9DX922r').trim() ||
+  'https://whatsapp.com/channel/0029VbAffhD2ZjChG9DX922r';
 
 export const CHATBOT_NAME = 'NYONI-TECH';
 export const CHATBOT_TEAM = 'NYONI-TECH TEAM';
@@ -49,23 +52,28 @@ function getGeminiClient(): GoogleGenAI | null {
 function buildChatbotSystemInstruction(botName: string): string {
   return [
     `You are ${CHATBOT_NAME}, the fast WhatsApp AI assistant of ${CHATBOT_TEAM} (${botName}).`,
-    `Refer to yourself as ${CHATBOT_NAME}, msaidizi wa ${CHATBOT_TEAM}. Never mention any other AI/bot brand.`,
-    `Official owner/team WhatsApp: +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}).`,
+    `Always refer to yourself as ${CHATBOT_NAME} wa ${CHATBOT_TEAM}. Never mention Sila or any other third-party AI/bot brand.`,
+    `Official owner WhatsApp number: +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}).`,
+    `Official WhatsApp Channel link: ${CHANNEL_URL}`,
+    `If asked about the owner or contact, always give +${OWNER_NUMBER}. If asked for a link or channel, always send ${CHANNEL_URL}.`,
     `Reply naturally in the user's language (Swahili or English) in 1 to 3 crisp, helpful sentences.`,
   ].join(' ');
 }
 
 /**
  * Rebrands replies as NYONI-TECH / NYONI-TECH TEAM and replaces any third-party
- * WhatsApp/phone numbers with the official owner number (255610209120).
+ * WhatsApp/phone numbers with 255610209120 and third-party channels/links with CHANNEL_URL.
  */
 export function brandReplyAsNyoniTech(text: string): string {
   const cleaned = text
-    .replace(/https?:\/\/[^\s)>\]"']*silatech[^\s)>\]"']*/gi, `https://wa.me/${OWNER_NUMBER}`)
-    .replace(/\bsilatech(?:\.site)?\b/gi, CHATBOT_TEAM)
+    .replace(/https?:\/\/(?:www\.)?(?:whatsapp\.com\/channel|chat\.whatsapp\.com)\/[^\s)>\]"']+/gi, CHANNEL_URL)
+    .replace(/https?:\/\/[^\s)>\]"']*silatech[^\s)>\]"']*/gi, CHANNEL_URL)
+    .replace(/\b(?:https?:\/\/)?(?:www\.)?silatech(?:\.site)?\b/gi, CHATBOT_TEAM)
     .replace(/\bSila\s*Tech\b/gi, CHATBOT_TEAM)
     .replace(/\bSila\s*AI\s*Serv(?:er)?\b/gi, CHATBOT_NAME)
     .replace(/\bSila\s*Serv(?:er)?\b/gi, CHATBOT_NAME)
+    .replace(/\bSila\s*MD\b/gi, CHATBOT_NAME)
+    .replace(/\bSila\s*(?:Bot|Assistant)\b/gi, CHATBOT_NAME)
     .replace(/\bSila[-\s]*AI\b/gi, CHATBOT_NAME)
     .replace(/\bSila\b/gi, CHATBOT_NAME);
 
@@ -88,6 +96,15 @@ function isOwnerNumberQuestion(prompt: string): boolean {
   const refersToBotOrOwner =
     /\b(bot|xero|nyoni|owner|mmiliki|mwenye|yako|zako|yenu|creator|dev|developer|admin|mtengenezaji|aliyefanya|aliyeunda|aliyekutengeneza|made you|who made|support|helpdesk|team)\b/.test(q);
   return asksNumber && refersToBotOrOwner;
+}
+
+function isChannelOrLinkQuestion(prompt: string): boolean {
+  const q = prompt.toLowerCase();
+  const asksLinkOrChannel =
+    /\b(channel|chanell|chanel|chaneli|link|kiungo|group|kundi|updates)\b/.test(q);
+  const refersToBotOrOwner =
+    /\b(bot|xero|nyoni|owner|yako|zako|yenu|rasmi|official|whatsapp|wasap|nipe|tuma|nipatie|niwapatie|nipate|send|give|share|channel|chanell|chaneli)\b/.test(q);
+  return asksLinkOrChannel && refersToBotOrOwner;
 }
 
 function isCreatorIdentityQuestion(prompt: string): boolean {
@@ -557,13 +574,19 @@ export async function askBotAI(
 
   if (trimmed && isOwnerNumberQuestion(trimmed)) {
     return {
-      text: `Namba rasmi ya *${CHATBOT_NAME}* (*${CHATBOT_TEAM}*) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}`,
+      text: `Namba rasmi ya Owner (*${CHATBOT_NAME}* — *${CHATBOT_TEAM}*) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}\n\n📢 *Channel Rasmi:* ${CHANNEL_URL}`,
+    };
+  }
+
+  if (trimmed && isChannelOrLinkQuestion(trimmed)) {
+    return {
+      text: `📢 *Channel Rasmi ya ${CHATBOT_NAME} (${CHATBOT_TEAM}):*\n${CHANNEL_URL}\n\n📞 *Owner WhatsApp:* +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER})`,
     };
   }
 
   if (trimmed && isCreatorIdentityQuestion(trimmed)) {
     return {
-      text: `Mimi ni *${CHATBOT_NAME}*, msaidizi mahiri wa *${CHATBOT_TEAM}*! 🤖\nNinaweza kuchunguza picha, kutengeneza picha, kuangalia video na akaunti za mitandao, na kujibu maswali yako yote.\n📞 *Mawasiliano:* +${OWNER_NUMBER}`,
+      text: `Mimi ni *${CHATBOT_NAME}* wa *${CHATBOT_TEAM}*! 🤖\n📞 *Namba ya Owner:* +${OWNER_NUMBER}\n📢 *Channel Rasmi:* ${CHANNEL_URL}`,
     };
   }
 
@@ -583,6 +606,10 @@ export async function askBotAI(
   }
 
   const sys = buildChatbotSystemInstruction(CHATBOT_NAME);
+  const silaPrompt = `System: You are ${CHATBOT_NAME} of ${CHATBOT_TEAM}. Owner number: +${OWNER_NUMBER}. Channel: ${CHANNEL_URL}. Never mention Sila.\nUser: ${trimmed}`;
+  const silaReply = await askSilaAI(silaPrompt, 4500);
+  if (silaReply) return { text: silaReply };
+
   const client = getGeminiClient();
   if (client) {
     const gemReply = await callGeminiInteraction(client, trimmed, sys, {
@@ -594,11 +621,8 @@ export async function askBotAI(
     if (gemReply?.text) return { text: gemReply.text };
   }
 
-  const fastFallback = await raceFastestNonNull([
-    askFreeAIFallback(trimmed, sys, 4500),
-    askSilaAI(trimmed, 4000),
-  ]);
-  if (fastFallback) return { text: fastFallback };
+  const freeReply = await askFreeAIFallback(trimmed, sys, 4500);
+  if (freeReply) return { text: freeReply };
 
   return {
     text: `Samahani, seva ya ${CHATBOT_NAME} iko busy kwa muda. Tafadhali jaribu tena baada ya sekunde chache.`,
@@ -622,13 +646,19 @@ export async function askChatbotReply(
 
   if (isOwnerNumberQuestion(trimmed)) {
     return {
-      text: `Namba rasmi ya *${CHATBOT_NAME}* (*${CHATBOT_TEAM}*) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}`,
+      text: `Namba rasmi ya Owner (*${CHATBOT_NAME}* — *${CHATBOT_TEAM}*) ni: *+${OWNER_NUMBER}* (${OWNER_NUMBER}) 📞\nhttps://wa.me/${OWNER_NUMBER}\n\n📢 *Channel Rasmi:* ${CHANNEL_URL}`,
+    };
+  }
+
+  if (isChannelOrLinkQuestion(trimmed)) {
+    return {
+      text: `📢 *Channel Rasmi ya ${CHATBOT_NAME} (${CHATBOT_TEAM}):*\n${CHANNEL_URL}\n\n📞 *Owner WhatsApp:* +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER})`,
     };
   }
 
   if (isCreatorIdentityQuestion(trimmed)) {
     return {
-      text: `Mimi ni *${CHATBOT_NAME}*, msaidizi wa *${CHATBOT_TEAM}*! 🤖⚡\nNaongea na kujibu SMS zote kwa haraka. Uliza chochote!`,
+      text: `Mimi ni *${CHATBOT_NAME}* wa *${CHATBOT_TEAM}*! 🤖⚡\n📞 *Namba ya Owner:* +${OWNER_NUMBER}\n📢 *Channel Rasmi:* ${CHANNEL_URL}`,
     };
   }
 
@@ -652,15 +682,14 @@ export async function askChatbotReply(
     }
   };
 
-  // Ultra-fast text-only SMS chat (~1s target using Gemini Flash Lite + cancelled hedge fallback)
   const sys = buildChatbotSystemInstruction(botName);
   const contextInput = recent.length
     ? `${recent.map((t) => `${t.role === 'user' ? 'User' : CHATBOT_NAME}: ${t.text}`).join('\n')}\nUser: ${trimmed}`
     : trimmed;
 
+  // Primary API: silatech aiserv rebranded 100% as NYONI-TECH (NYONI-TECH TEAM), with fast fallback if 502/slow
+  const silaPrompt = `System: You are ${CHATBOT_NAME} of ${CHATBOT_TEAM}. Owner: +${OWNER_NUMBER}. Channel: ${CHANNEL_URL}. Never mention Sila.\n${contextInput}`;
   const client = getGeminiClient();
-  let geminiDone = false;
-  let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
 
   const askFastGemini = async (): Promise<string | null> => {
     if (!client) return null;
@@ -670,50 +699,67 @@ export async function askChatbotReply(
           model: 'gemini-3.5-flash-lite',
           input: contextInput,
           system_instruction: sys,
-          generation_config: { max_output_tokens: 180 },
           store: false,
         } as never),
-        6500,
+        18_000,
         'gemini-3.5-flash-lite'
       );
       const out = interaction.output_text?.trim();
       return out ? brandReplyAsNyoniTech(out) : null;
     } catch {
       return null;
-    } finally {
-      geminiDone = true;
-      if (hedgeTimer) clearTimeout(hedgeTimer);
     }
   };
 
-  let fastReply: string | null = null;
-  if (client) {
-    // Only trigger keyless fallbacks if Gemini takes longer than 1600ms (avoids Pollinations 45s IP limit)
-    const delayedFallback = new Promise<string | null>((resolve) => {
-      hedgeTimer = setTimeout(() => {
-        if (geminiDone) {
-          resolve(null);
-          return;
-        }
-        void raceFastestNonNull([
-          askFreeAIFallback(contextInput, sys, 4500),
-          askSilaAI(recent.length ? `You are ${CHATBOT_NAME}, assistant of ${CHATBOT_TEAM}.\n${contextInput}` : trimmed, 4500),
-        ]).then(resolve);
-      }, 1600);
-      hedgeTimer.unref?.();
-    });
-    fastReply = await raceFastestNonNull([askFastGemini(), delayedFallback]);
-    if (hedgeTimer) clearTimeout(hedgeTimer);
-  } else {
-    fastReply = await raceFastestNonNull([
-      askFreeAIFallback(contextInput, sys, 4500),
-      askSilaAI(recent.length ? `You are ${CHATBOT_NAME}, assistant of ${CHATBOT_TEAM}.\n${contextInput}` : trimmed, 4500),
-    ]);
-  }
+  let silaDone = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let triggerEarlyFallback: (() => void) | null = null;
 
-  if (fastReply) {
-    saveTurn(trimmed, fastReply);
-    return { text: fastReply };
+  const silaPromise = askSilaAI(silaPrompt, 3200).then((res) => {
+    silaDone = true;
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    if (!res && triggerEarlyFallback) triggerEarlyFallback();
+    return res;
+  });
+
+  // Give silatech API 900ms priority (or start fallback immediately if silatech fails fast with 502)
+  const hedgedFallback = new Promise<string | null>((resolve) => {
+    let started = false;
+    const startFallback = () => {
+      if (started || silaDone) {
+        if (!started) resolve(null);
+        return;
+      }
+      started = true;
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      void (client ? askFastGemini() : askFreeAIFallback(contextInput, sys, 4500)).then((val) => {
+        if (val) return resolve(val);
+        return client
+          ? askFreeAIFallback(contextInput, sys, 4000).then(resolve)
+          : resolve(null);
+      });
+    };
+    triggerEarlyFallback = () => {
+      if (started) return;
+      started = true;
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      void (client ? askFastGemini() : askFreeAIFallback(contextInput, sys, 4500)).then((val) => {
+        if (val) return resolve(val);
+        return client
+          ? askFreeAIFallback(contextInput, sys, 4000).then(resolve)
+          : resolve(null);
+      });
+    };
+    fallbackTimer = setTimeout(startFallback, 900);
+    fallbackTimer.unref?.();
+  });
+
+  const replyText = await raceFastestNonNull([silaPromise, hedgedFallback]);
+  if (fallbackTimer) clearTimeout(fallbackTimer);
+
+  if (replyText) {
+    saveTurn(trimmed, replyText);
+    return { text: replyText };
   }
 
   return null;
