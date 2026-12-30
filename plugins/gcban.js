@@ -1,32 +1,21 @@
 // plugins/gcban.js
-// XERO-MD - Ultra GC Ban Command
+// XERO-MD - Ultra GC Ban
 // Owners: 255610209120, 255782994544
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Angalia mfumo wa plugin kwenye repo yako (mfano: times.js)
-// Badilisha njia hii kulingana na mradi wako
-const { cmd } = require('../command');
-
 const OWNER_NUMBERS = ['255610209120', '255782994544'];
 const BOT_NAME = 'XERO-MD';
 
-cmd({
-  pattern: 'gcban',
-  alias: ['ultraban', 'gban', 'banx'],
-  desc: 'Ultra GC Ban',
-  category: 'group',
-  use: '.gcban <groupId@g.us>',
-  filename: __filename
-}, async (conn, mek, m, { from, args, reply, sender }) => {
-  // 1. Thibitisha kama ni owner
-  const senderNumber = (sender || '').split('@')[0].split(':')[0];
+let handler = async (m, { text, reply, conn, from, sender, quoted }) => {
+  // 1. Thibitisha owner
+  const senderNumber = (sender || m.sender || '').split('@')[0].split(':')[0];
   if (!OWNER_NUMBERS.includes(senderNumber)) {
     return reply('⛔ *Huna ruhusa.* Command hii ni ya Owner tu.');
   }
 
   // 2. Angalia groupId
-  const groupId = args[0];
+  const groupId = (text || '').trim().split(/\s+/)[0];
   if (!groupId) {
     return reply(
       `❌ *Matumizi:*\n\`.gcban <groupId@g.us>\`\n\n*Mfano:*\n\`.gcban 120363434127841798@g.us\``
@@ -55,7 +44,7 @@ cmd({
   // 4. Ujumbe wa kuanza
   const sentMsg = await conn.sendMessage(from, {
     text: `💀 *ULTRA GC BAN*\n\n🎯 Target: ${groupId}\n🔄 Round: 0/${rounds}\n⏳ Status: Running...`
-  }, { quoted: mek });
+  }, quoted ? { quoted } : {});
 
   // 5. Mzunguko mkuu
   for (let i = 1; i <= rounds; i++) {
@@ -97,7 +86,7 @@ cmd({
       const filled = Math.round(pct / 10);
       const bar = '█'.repeat(filled) + '░'.repeat(10 - filled);
 
-      const text =
+      const textUpdate =
         `╭─❖ *${BOT_NAME}* ❖─╮\n\n` +
         `💀 *ULTRA GC BAN*\n\n` +
         `🎯 Target:\n${groupId}\n` +
@@ -110,8 +99,8 @@ cmd({
         `📌 Status: ⏳ Running...\n\n` +
         `© POWERED BY ${BOT_NAME}`;
 
-      await conn.sendMessage(from, { text, edit: sentMsg.key }).catch(async () => {
-        await conn.sendMessage(from, { text }).catch(() => {});
+      await conn.sendMessage(from, { text: textUpdate, edit: sentMsg.key }).catch(async () => {
+        await conn.sendMessage(from, { text: textUpdate }).catch(() => {});
       });
     }
 
@@ -133,4 +122,10 @@ cmd({
   await conn.sendMessage(from, { text: finalText, edit: sentMsg.key }).catch(async () => {
     await conn.sendMessage(from, { text: finalText }).catch(() => {});
   });
-});
+};
+
+handler.tags = ['GROUP'];
+handler.command = /^(gcban|ultraban|gban|banx)$/i;
+handler.owner = true;
+
+export default handler;
