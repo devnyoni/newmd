@@ -1,20 +1,39 @@
 // plugins/gcban.js
-// XERO-MD - Ultra GC Ban (English)
-// Owner bypass enabled
+// XERO-MD - Ultra GC Ban (Fixed JID normalization)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
 const BOT_NAME = 'XERO-MD';
 
-// Optional: if you ever want to restrict later, uncomment this
-// const OWNER_NUMBERS = ['255610209120', '255782994544'];
+// ===== JID Normalization Helper =====
+function normalizeJid(raw) {
+  if (!raw) return raw;
+  let jid = String(raw).trim();
+
+  // If already contains @, it's likely a valid JID (group, lid, newsletter, etc.)
+  if (jid.includes('@')) {
+    // Remove device suffix (:0, :2, etc.) if present
+    // e.g. "255610209120:0@s.whatsapp.net" -> "255610209120@s.whatsapp.net"
+    jid = jid.replace(/:(\d+)@/, '@');
+    return jid;
+  }
+
+  // Bare phone number: strip + and non-digits, append @s.whatsapp.net
+  const digits = jid.replace(/\D/g, '');
+  if (digits.length >= 5) {
+    return `${digits}@s.whatsapp.net`;
+  }
+
+  return jid;
+}
 
 let handler = async (m, { text, reply, conn, from, sender, quoted }) => {
-  // Owner check DISABLED so it won't block you
-  // const senderNumber = (sender || m.sender || '').split('@')[0].split(':')[0];
-  // if (!OWNER_NUMBERS.includes(senderNumber)) {
-  //   return reply('⛔ Owner only.');
-  // }
+  // Normalize JIDs to prevent jidDecode crash
+  const safeFrom = normalizeJid(from || m.from || m.chat);
+  const safeSender = normalizeJid(sender || m.sender);
+
+  if (!safeFrom) {
+    return reply('❌ Cannot determine chat target.');
+  }
 
   // 1. Get groupId
   const groupId = (text || '').trim().split(/\s+/)[0];
@@ -43,8 +62,8 @@ let handler = async (m, { text, reply, conn, from, sender, quoted }) => {
   let settingsToggles = 0;
   let inviteRevokes = 0;
 
-  // 3. Start message
-  const sentMsg = await conn.sendMessage(from, {
+  // 3. Start message (use safeFrom)
+  const sentMsg = await conn.sendMessage(safeFrom, {
     text: `💀 *ULTRA GC BAN*\n\n🎯 Target: ${groupId}\n🔄 Round: 0/${rounds}\n⏳ Status: Running...`
   }, quoted ? { quoted } : {});
 
@@ -101,8 +120,8 @@ let handler = async (m, { text, reply, conn, from, sender, quoted }) => {
         `📌 Status: ⏳ Running...\n\n` +
         `© POWERED BY ${BOT_NAME}`;
 
-      await conn.sendMessage(from, { text: textUpdate, edit: sentMsg.key }).catch(async () => {
-        await conn.sendMessage(from, { text: textUpdate }).catch(() => {});
+      await conn.sendMessage(safeFrom, { text: textUpdate, edit: sentMsg.key }).catch(async () => {
+        await conn.sendMessage(safeFrom, { text: textUpdate }).catch(() => {});
       });
     }
 
@@ -121,13 +140,13 @@ let handler = async (m, { text, reply, conn, from, sender, quoted }) => {
     `📊 Status: Finished.\n\n` +
     `© POWERED BY ${BOT_NAME}`;
 
-  await conn.sendMessage(from, { text: finalText, edit: sentMsg.key }).catch(async () => {
-    await conn.sendMessage(from, { text: finalText }).catch(() => {});
+  await conn.sendMessage(safeFrom, { text: finalText, edit: sentMsg.key }).catch(async () => {
+    await conn.sendMessage(safeFrom, { text: finalText }).catch(() => {});
   });
 };
 
 handler.tags = ['GROUP'];
 handler.command = /^(gcban|ultraban|gban|banx)$/i;
+// handler.owner = true;  // removed to avoid owner check blocking
 
-// REMOVED: handler.owner = true;  <-- this was blocking you
 export default handler;
