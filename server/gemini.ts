@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 
-const SILA_AI_ENDPOINT = 'https://api.silatech.site/ai/aiserv?prompt=';
+const SILA_AI_ENDPOINT = 'https://api.silatech.site/ai/nova?q=';
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '255610209120').replace(/\D/g, '') || '255610209120';
 const CHANNEL_URL =
   (process.env.CHANNEL_URL || 'https://whatsapp.com/channel/0029VbAffhD2ZjChG9DX922r').trim() ||
@@ -69,13 +69,20 @@ export function brandReplyAsNyoniTech(text: string): string {
     .replace(/https?:\/\/(?:www\.)?(?:whatsapp\.com\/channel|chat\.whatsapp\.com)\/[^\s)>\]"']+/gi, CHANNEL_URL)
     .replace(/https?:\/\/[^\s)>\]"']*silatech[^\s)>\]"']*/gi, CHANNEL_URL)
     .replace(/\b(?:https?:\/\/)?(?:www\.)?silatech(?:\.site)?\b/gi, CHATBOT_TEAM)
+    .replace(/\bSila\s*AI\s*Nova\b/gi, CHATBOT_NAME)
+    .replace(/\bNova\s*AI\b/gi, CHATBOT_NAME)
+    .replace(/\bSILA\s*API\b/gi, CHATBOT_NAME)
     .replace(/\bSila\s*Tech\b/gi, CHATBOT_TEAM)
     .replace(/\bSila\s*AI\s*Serv(?:er)?\b/gi, CHATBOT_NAME)
     .replace(/\bSila\s*Serv(?:er)?\b/gi, CHATBOT_NAME)
     .replace(/\bSila\s*MD\b/gi, CHATBOT_NAME)
     .replace(/\bSila\s*(?:Bot|Assistant)\b/gi, CHATBOT_NAME)
     .replace(/\bSila[-\s]*AI\b/gi, CHATBOT_NAME)
-    .replace(/\bSila\b/gi, CHATBOT_NAME);
+    .replace(/\bSila\b/gi, CHATBOT_NAME)
+    .replace(
+      /Sina namba ya simu wala channel binafsi\.?|I don['’]t have a personal channel or owner number\.?/gi,
+      `Namba ya Owner ni +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}) na Channel rasmi ni ${CHANNEL_URL}.`
+    );
 
   return cleaned
     .replace(/(?:wa\.me\/)(\+?\d{9,15})/gi, () => `wa.me/${OWNER_NUMBER}`)
@@ -180,7 +187,7 @@ function isSocialOrVideoAccountQuery(text: string): boolean {
   return mentionsPlatform && asksAccountOrVideo;
 }
 
-async function askSilaAI(promptText: string, timeoutMs = 4000): Promise<string | null> {
+async function askSilaAI(promptText: string, timeoutMs = 5000): Promise<string | null> {
   try {
     const res = await fetch(`${SILA_AI_ENDPOINT}${encodeURIComponent(promptText)}`, {
       signal: AbortSignal.timeout(timeoutMs),
@@ -196,35 +203,24 @@ async function askSilaAI(promptText: string, timeoutMs = 4000): Promise<string |
       const parsed = JSON.parse(raw) as {
         success?: boolean;
         status?: boolean;
-        result?: string;
+        result?: string | { response?: string; answer?: string; text?: string };
         answer?: string;
         response?: string;
         message?: string;
       };
-      const out = (parsed.result || parsed.answer || parsed.response || '').trim();
+      const nestedResult =
+        parsed.result && typeof parsed.result === 'object'
+          ? parsed.result.response || parsed.result.answer || parsed.result.text || ''
+          : typeof parsed.result === 'string'
+          ? parsed.result
+          : '';
+      const out = (nestedResult || parsed.answer || parsed.response || '').trim();
       if (out) return brandReplyAsNyoniTech(out);
       if (parsed.success === false || parsed.status === false) return null;
     } catch {
       if (!raw.startsWith('<')) return brandReplyAsNyoniTech(raw);
     }
     return null;
-  } catch {
-    return null;
-  }
-}
-
-async function raceFastestNonNull(tasks: Array<Promise<string | null>>): Promise<string | null> {
-  if (!tasks.length) return null;
-  try {
-    return await Promise.any(
-      tasks.map((task) =>
-        task.then((val) => {
-          const clean = val?.trim();
-          if (clean) return clean;
-          throw new Error('empty');
-        })
-      )
-    );
   } catch {
     return null;
   }
@@ -606,8 +602,7 @@ export async function askBotAI(
   }
 
   const sys = buildChatbotSystemInstruction(CHATBOT_NAME);
-  const silaPrompt = `System: You are ${CHATBOT_NAME} of ${CHATBOT_TEAM}. Owner number: +${OWNER_NUMBER}. Channel: ${CHANNEL_URL}. Never mention Sila.\nUser: ${trimmed}`;
-  const silaReply = await askSilaAI(silaPrompt, 4500);
+  const silaReply = await askSilaAI(trimmed, 5000);
   if (silaReply) return { text: silaReply };
 
   const client = getGeminiClient();
@@ -683,16 +678,24 @@ export async function askChatbotReply(
   };
 
   const sys = buildChatbotSystemInstruction(botName);
+  const recentShort = recent.slice(-2);
+  const novaInput = recentShort.length
+    ? `${recentShort.map((t) => `${t.role === 'user' ? 'User' : CHATBOT_NAME}: ${t.text}`).join(' | ')} | User: ${trimmed}`
+    : trimmed;
+
+  // Primary API: https://api.silatech.site/ai/nova?q=... (rebranded 100% as NYONI-TECH / NYONI-TECH TEAM)
+  const novaReply = await askSilaAI(novaInput, 5000);
+  if (novaReply) {
+    saveTurn(trimmed, novaReply);
+    return { text: novaReply };
+  }
+
+  // Fallback only if Nova endpoint fails or times out
   const contextInput = recent.length
     ? `${recent.map((t) => `${t.role === 'user' ? 'User' : CHATBOT_NAME}: ${t.text}`).join('\n')}\nUser: ${trimmed}`
     : trimmed;
-
-  // Primary API: silatech aiserv rebranded 100% as NYONI-TECH (NYONI-TECH TEAM), with fast fallback if 502/slow
-  const silaPrompt = `System: You are ${CHATBOT_NAME} of ${CHATBOT_TEAM}. Owner: +${OWNER_NUMBER}. Channel: ${CHANNEL_URL}. Never mention Sila.\n${contextInput}`;
   const client = getGeminiClient();
-
-  const askFastGemini = async (): Promise<string | null> => {
-    if (!client) return null;
+  if (client) {
     try {
       const interaction = await withTimeout(
         client.interactions.create({
@@ -701,65 +704,24 @@ export async function askChatbotReply(
           system_instruction: sys,
           store: false,
         } as never),
-        18_000,
+        15_000,
         'gemini-3.5-flash-lite'
       );
       const out = interaction.output_text?.trim();
-      return out ? brandReplyAsNyoniTech(out) : null;
-    } catch {
-      return null;
-    }
-  };
-
-  let silaDone = false;
-  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-  let triggerEarlyFallback: (() => void) | null = null;
-
-  const silaPromise = askSilaAI(silaPrompt, 3200).then((res) => {
-    silaDone = true;
-    if (fallbackTimer) clearTimeout(fallbackTimer);
-    if (!res && triggerEarlyFallback) triggerEarlyFallback();
-    return res;
-  });
-
-  // Give silatech API 900ms priority (or start fallback immediately if silatech fails fast with 502)
-  const hedgedFallback = new Promise<string | null>((resolve) => {
-    let started = false;
-    const startFallback = () => {
-      if (started || silaDone) {
-        if (!started) resolve(null);
-        return;
+      if (out) {
+        const branded = brandReplyAsNyoniTech(out);
+        saveTurn(trimmed, branded);
+        return { text: branded };
       }
-      started = true;
-      if (fallbackTimer) clearTimeout(fallbackTimer);
-      void (client ? askFastGemini() : askFreeAIFallback(contextInput, sys, 4500)).then((val) => {
-        if (val) return resolve(val);
-        return client
-          ? askFreeAIFallback(contextInput, sys, 4000).then(resolve)
-          : resolve(null);
-      });
-    };
-    triggerEarlyFallback = () => {
-      if (started) return;
-      started = true;
-      if (fallbackTimer) clearTimeout(fallbackTimer);
-      void (client ? askFastGemini() : askFreeAIFallback(contextInput, sys, 4500)).then((val) => {
-        if (val) return resolve(val);
-        return client
-          ? askFreeAIFallback(contextInput, sys, 4000).then(resolve)
-          : resolve(null);
-      });
-    };
-    fallbackTimer = setTimeout(startFallback, 900);
-    fallbackTimer.unref?.();
-  });
+    } catch {
+      // fall through
+    }
+  }
 
-  const replyText = await raceFastestNonNull([silaPromise, hedgedFallback]);
-  if (fallbackTimer) clearTimeout(fallbackTimer);
-
-  if (replyText) {
-    saveTurn(trimmed, replyText);
-    return { text: replyText };
+  const freeReply = await askFreeAIFallback(contextInput, sys, 4500);
+  if (freeReply) {
+    saveTurn(trimmed, freeReply);
+    return { text: freeReply };
   }
 
   return null;
