@@ -4,6 +4,7 @@ import {
   Headphones,
   Home,
   Info,
+  Menu,
   MessageCircle,
   Star,
   X,
@@ -39,6 +40,7 @@ export default function App() {
   const [serverConnected, setServerConnected] = useState<boolean>(false);
   const [selectedPhone, setSelectedPhone] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<NavModal>('none');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [robotFailed, setRobotFailed] = useState<boolean>(false);
   const [badgeFailed, setBadgeFailed] = useState<boolean>(false);
   const phoneInputRef = useRef<HTMLInputElement | null>(null);
@@ -162,14 +164,14 @@ export default function App() {
             </span>
           </button>
 
-          {/* Right Navigation Links */}
-          <nav className="flex items-center gap-1.5 sm:gap-5 text-xs sm:text-sm font-medium">
+          {/* Desktop & Tablet Navigation Links */}
+          <nav className="hidden sm:flex items-center gap-3 md:gap-5 text-sm font-medium">
             <button
               type="button"
               onClick={() => setActiveModal('none')}
-              className={`flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-full transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-4 py-1.5 rounded-full transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeModal === 'none'
-                  ? 'bg-[#07261c]/90 border border-[#14f18c]/70 text-white shadow-[0_0_16px_rgba(20,241,140,0.28)]'
+                  ? 'bg-[#07261c]/90 border border-[#14f18c]/75 text-white shadow-[0_0_16px_rgba(20,241,140,0.28),0_0_10px_rgba(34,211,238,0.16)]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
@@ -180,9 +182,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveModal('features')}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeModal === 'features'
-                  ? 'bg-[#07261c]/90 border border-[#14f18c]/70 text-white'
+                  ? 'bg-[#07261c]/90 border border-cyan-400/70 text-white shadow-[0_0_14px_rgba(34,211,238,0.2)]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
@@ -193,30 +195,127 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveModal('support')}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeModal === 'support'
-                  ? 'bg-[#07261c]/90 border border-[#14f18c]/70 text-white'
+                  ? 'bg-[#07261c]/90 border border-cyan-400/70 text-white shadow-[0_0_14px_rgba(34,211,238,0.2)]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
               <Headphones className="w-3.5 h-3.5" />
-              <span className="hidden xs:inline sm:inline">Support</span>
+              <span>Support</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveModal('about')}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeModal === 'about'
-                  ? 'bg-[#07261c]/90 border border-[#14f18c]/70 text-white'
+                  ? 'bg-[#07261c]/90 border border-cyan-400/70 text-white shadow-[0_0_14px_rgba(34,211,238,0.2)]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
               <Info className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">About</span>
+              <span>About</span>
             </button>
           </nav>
+
+          {/* Android / Mobile Navigation Trigger */}
+          <div className="flex sm:hidden items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveModal('none');
+                setMobileMenuOpen(false);
+              }}
+              className={`flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-full text-xs font-medium transition-all cursor-pointer ${
+                activeModal === 'none'
+                  ? 'bg-[#07261c]/90 border border-[#14f18c]/75 text-white shadow-[0_0_14px_rgba(20,241,140,0.26)]'
+                  : 'text-slate-300 border border-slate-500/25'
+              }`}
+            >
+              <Home className="w-3.5 h-3.5 text-[#14f18c]" />
+              <span>Home</span>
+            </button>
+
+            <button
+              type="button"
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              className="w-11 h-11 rounded-full bg-[#07181b]/90 border border-cyan-400/35 text-slate-100 flex items-center justify-center hover:border-[#14f18c]/70 transition-colors cursor-pointer"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+          </div>
         </div>
+
+        {/* Mobile Dropdown Menu */}
+        {mobileMenuOpen && (
+          <div className="sm:hidden max-w-6xl mx-auto px-4 pb-3">
+            <div className="bg-[#051417]/95 backdrop-blur-xl border border-cyan-400/35 rounded-2xl p-2 grid grid-cols-2 gap-2 shadow-[0_14px_32px_rgba(0,0,0,0.65)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModal('none');
+                  setMobileMenuOpen(false);
+                }}
+                className={`min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  activeModal === 'none'
+                    ? 'bg-[#0a2d21] border border-[#14f18c]/65 text-white'
+                    : 'bg-[#0b1c20] text-slate-300 hover:text-white'
+                }`}
+              >
+                <Home className="w-4 h-4 text-[#14f18c]" />
+                <span>Home</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModal('features');
+                  setMobileMenuOpen(false);
+                }}
+                className={`min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  activeModal === 'features'
+                    ? 'bg-[#0a2d21] border border-cyan-400/65 text-white'
+                    : 'bg-[#0b1c20] text-slate-300 hover:text-white'
+                }`}
+              >
+                <Star className="w-4 h-4 text-cyan-300" />
+                <span>Features</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModal('support');
+                  setMobileMenuOpen(false);
+                }}
+                className={`min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  activeModal === 'support'
+                    ? 'bg-[#0a2d21] border border-cyan-400/65 text-white'
+                    : 'bg-[#0b1c20] text-slate-300 hover:text-white'
+                }`}
+              >
+                <Headphones className="w-4 h-4 text-[#14f18c]" />
+                <span>Support</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModal('about');
+                  setMobileMenuOpen(false);
+                }}
+                className={`min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  activeModal === 'about'
+                    ? 'bg-[#0a2d21] border border-cyan-400/65 text-white'
+                    : 'bg-[#0b1c20] text-slate-300 hover:text-white'
+                }`}
+              >
+                <Info className="w-4 h-4 text-cyan-300" />
+                <span>About</span>
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Main Centered Hero + Pair Card + Flanking Visuals */}
@@ -225,7 +324,7 @@ export default function App() {
           {/* Left Floating Cyber Robot Visual */}
           {!robotFailed && (
             <div
-              className="pointer-events-none hidden lg:block absolute left-0 xl:left-4 top-1/2 -translate-y-1/2 w-[285px] xl:w-[325px] select-none"
+              className="pointer-events-none hidden md:block absolute -left-4 lg:left-0 xl:left-4 top-1/2 -translate-y-1/2 w-[180px] lg:w-[275px] xl:w-[325px] z-0 select-none"
               style={{
                 maskImage: 'radial-gradient(ellipse at center, black 55%, transparent 94%)',
                 WebkitMaskImage: 'radial-gradient(ellipse at center, black 55%, transparent 94%)',
@@ -235,7 +334,7 @@ export default function App() {
                 src={robotMascotImg}
                 alt="XERO-MD Cyber Assistant"
                 onError={() => setRobotFailed(true)}
-                className="w-full h-auto object-contain mix-blend-screen opacity-95"
+                className="w-full h-auto object-contain mix-blend-screen opacity-95 animate-float-slow drop-shadow-[0_0_24px_rgba(20,241,140,0.22)]"
               />
             </div>
           )}
@@ -243,7 +342,7 @@ export default function App() {
           {/* Right Floating 3D WhatsApp Badge */}
           {!badgeFailed && (
             <div
-              className="pointer-events-none hidden lg:block absolute right-2 xl:right-8 top-[46%] -translate-y-1/2 w-[215px] xl:w-[250px] rotate-[6deg] select-none"
+              className="pointer-events-none hidden md:block absolute -right-2 lg:right-2 xl:right-8 top-[46%] -translate-y-1/2 w-[145px] lg:w-[215px] xl:w-[250px] rotate-[6deg] z-0 select-none"
               style={{
                 maskImage: 'radial-gradient(circle at center, black 56%, transparent 95%)',
                 WebkitMaskImage: 'radial-gradient(circle at center, black 56%, transparent 95%)',
@@ -253,7 +352,8 @@ export default function App() {
                 src={whatsappBadgeImg}
                 alt="WhatsApp 3D Icon"
                 onError={() => setBadgeFailed(true)}
-                className="w-full h-auto object-contain mix-blend-screen opacity-95 drop-shadow-[0_0_28px_rgba(20,241,140,0.35)]"
+                className="w-full h-auto object-contain mix-blend-screen opacity-95 animate-float-slow drop-shadow-[0_0_28px_rgba(20,241,140,0.35)]"
+                style={{ animationDelay: '1.2s' }}
               />
             </div>
           )}
@@ -315,7 +415,7 @@ export default function App() {
           onClick={() => setActiveModal('none')}
         >
           <div
-            className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-[#061215] border border-emerald-400/35 rounded-2xl p-6 shadow-[0_0_50px_rgba(16,242,135,0.18)]"
+            className="w-full max-w-5xl max-h-[88vh] overflow-y-auto bg-[#061215] border border-cyan-400/35 rounded-2xl p-6 shadow-[0_0_50px_rgba(16,242,135,0.18),0_0_24px_rgba(34,211,238,0.14)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-4 mb-5 border-b border-emerald-400/20">
