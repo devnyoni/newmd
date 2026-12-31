@@ -52,27 +52,8 @@
   will-change: transform;
 }
 
-@keyframes xeroMarqueeLeft {
-  0% {
-    transform: translate3d(0%, 0, 0);
-  }
-  100% {
-    transform: translate3d(-50%, 0, 0);
-  }
-}
-
-.xero-marquee-track {
-  display: flex;
-  width: max-content;
-  will-change: transform;
-  animation: xeroMarqueeLeft var(--marquee-duration, 16s) linear infinite;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .animate-float-slow {
-    animation: none;
-  }
-  .xero-marquee-track {
     animation: none;
   }
 }

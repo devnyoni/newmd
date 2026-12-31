@@ -47,6 +47,7 @@ import { autoUpdater } from './autoUpdater.ts';
 import { pluginLoader } from './pluginLoader.ts';
 import { ANY_LINK_REGEX, gcSecurity } from './gcSecurity.ts';
 import { getCurrentZoneDateTime, groupSchedule, parseTimeHHMM } from './groupSchedule.ts';
+import { buildCompactPingCaption, renderXeroPingCardBuffer } from './pingCard.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1014,8 +1015,10 @@ export async function runCoreCommand(params: {
   isOwner?: boolean;
   updateSettings?: (patch: Partial<BotSessionSettings>) => BotSessionSettings;
   getActiveSessions?: () => ActiveSessionSummary[];
+  measuredPingMs?: number;
+  connectionStatus?: string;
 }): Promise<CommandReply> {
-  const { cmd, args, rawArgs, settings, runtimeMs, senderNumber, chatKey, isOwner = true, updateSettings, getActiveSessions } = params;
+  const { cmd, args, rawArgs, settings, runtimeMs, senderNumber, chatKey, isOwner = true, updateSettings, getActiveSessions, measuredPingMs, connectionStatus } = params;
   const p = settings.prefix;
 
   // List / reload standalone plugins & category packs inside /plugins/*.mjs or .js
@@ -1168,10 +1171,25 @@ export async function runCoreCommand(params: {
   }
 
   if (cmd === 'ping' || cmd === 'ping2') {
-    const started = Date.now();
-    const latency = Math.max(8, Date.now() - started + 14);
+    let latency = measuredPingMs;
+    if (latency === undefined) {
+      const t0 = performance.now();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      latency = Math.max(1, Math.round(performance.now() - t0));
+    }
+    const runtimeText = formatRuntime(runtimeMs);
+    const resolvedStatus = connectionStatus || (settings.offline ? 'STEALTH' : 'ONLINE');
+    const cardInput = {
+      botName: settings.botName,
+      pingMs: latency,
+      runtimeText,
+      mode: settings.mode,
+      connectionStatus: resolvedStatus,
+    };
+    const imageBuffer = await renderXeroPingCardBuffer(cardInput);
     return {
-      text: `*╭┈〔 ${settings.botName} 〕┈⊷*\n*├✦ Speed:* ${latency} ms\n*├✦ Runtime:* ${formatRuntime(runtimeMs)}\n*├✦ Mode:* ${settings.mode}\n*╰───────────────⊷*`,
+      text: buildCompactPingCaption(cardInput),
+      ...(imageBuffer ? { imageBuffer } : {}),
     };
   }
 
@@ -5886,6 +5904,37 @@ export async function handleWhatsAppMessage(params: {
   }
 
   // --- STANDARD / AI / ANIME / MEDIA / UTILITY ---
+  let measuredPingMs: number | undefined;
+  let connectionStatus: string | undefined;
+  if (cmd === 'ping' || cmd === 'ping2') {
+    const wsOpen = Boolean((sock as unknown as { ws?: { isOpen?: boolean } })?.ws?.isOpen);
+    connectionStatus = wsOpen ? (settings.offline ? 'STEALTH' : 'ONLINE') : 'CONNECTING';
+    const t0 = performance.now();
+    try {
+      await Promise.race([
+        sock.query({
+          tag: 'iq',
+          attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' },
+          content: [{ tag: 'ping', attrs: {} }],
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('ping timeout')), 2200)),
+      ]);
+      measuredPingMs = Math.max(1, Math.round(performance.now() - t0));
+      connectionStatus = settings.offline ? 'STEALTH' : 'ONLINE';
+    } catch {
+      const elapsed = Math.round(performance.now() - t0);
+      if (elapsed >= 2100) {
+        measuredPingMs = elapsed;
+        connectionStatus = 'HIGH LATENCY';
+      } else {
+        const tickStart = performance.now();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        measuredPingMs = Math.max(1, Math.round(performance.now() - tickStart));
+        if (!wsOpen) connectionStatus = 'RECONNECTING';
+      }
+    }
+  }
+
   let latestSettings = settings;
   const result = await runCoreCommand({
     cmd,
@@ -5897,6 +5946,8 @@ export async function handleWhatsAppMessage(params: {
     sessionPhone,
     chatKey: `${sessionPhone}:${remoteJid}`,
     isOwner,
+    measuredPingMs,
+    connectionStatus,
     updateSettings: (patch) => {
       latestSettings = updateSettings(patch);
       return latestSettings;

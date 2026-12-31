@@ -1,0 +1,21 @@
+{
+  "120363000000000000@g.us": {
+    "enabled": false,
+    "antispam": true,
+    "antilink": true,
+    "alerts": true,
+    "autokick": false,
+    "maxWarnings": 3,
+    "floodLimit": 6,
+    "floodWindowSec": 10,
+    "stats": {
+      "totalMessages": 3,
+      "spamBlocked": 0,
+      "linksBlocked": 0,
+      "warningsIssued": 0,
+      "kicksIssued": 0
+    },
+    "warnings": {},
+    "logs": []
+  }
+}

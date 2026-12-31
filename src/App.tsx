@@ -18,7 +18,6 @@ import {
 import { ActiveBotsPanel } from './components/ActiveBotsPanel';
 import { MenuAndSimulator } from './components/MenuAndSimulator';
 import { HerokuDeploySection } from './components/HerokuDeploySection';
-import { XeroSpeedometer } from './components/XeroSpeedometer';
 import robotMascotImg from './assets/images/xero_robot_mascot_1798665205011.jpg';
 import whatsappBadgeImg from './assets/images/whatsapp_3d_badge_1798665204554.jpg';
 
@@ -396,9 +395,6 @@ export default function App() {
             phoneInputRef={phoneInputRef}
           />
         </div>
-
-        {/* Live XERO SPEED Ping Speedometer with Continuous Multi-Color Neon Marquee */}
-        <XeroSpeedometer serverConnected={serverConnected} />
       </main>
 
       {/* Bottom Footer matching screenshot */}
