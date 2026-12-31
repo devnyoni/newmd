@@ -45,7 +45,8 @@ import { runExtraCommand } from './extraCommands.ts';
 import { lookupPhoneMeta, runExtendedCommand } from './extendedCommands.ts';
 import { autoUpdater } from './autoUpdater.ts';
 import { pluginLoader } from './pluginLoader.ts';
-import { gcSecurity } from './gcSecurity.ts';
+import { ANY_LINK_REGEX, gcSecurity } from './gcSecurity.ts';
+import { getCurrentZoneDateTime, groupSchedule, parseTimeHHMM } from './groupSchedule.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -864,7 +865,7 @@ const OWNER_ONLY_COMMANDS = new Set([
   'mode', 'prefix', 'botname', 'ownername', 'ownernumber',
   'sudo', 'delsudo', 'listsudo',
   'autoread', 'autotyping', 'recording', 'statusview', 'statuslike', 'unstatus',
-  'autoreact', 'antilink', 'antidelete', 'antitag', 'antimention', 'antimetion', 'antiuse',
+  'autoreact', 'antidelete', 'antitag', 'antimention', 'antimetion', 'antiuse',
   'antivv', 'autovv', 'anticall', 'welcome', 'goodbye', 'online', 'offline', 'chatbot',
   'antistatus', 'antigcstatus', 'antigroupstatus', 'adminaction',
   'mentionreply', 'autochreact', 'botdp', 'statusemoji',
@@ -2030,6 +2031,13 @@ export async function runCoreCommand(params: {
             : `⌨️ *Auto-Typing is now OFF.*`,
         };
       }
+      if (key === 'antilink') {
+        return {
+          text: nextVal
+            ? `🛡️ *Anti-Link is now ON!*\n• Bot itafuta SMS yenye *link yoyote* kwenye group.\n• Mtu atapewa *Warning mara 2* (1/3, 2/3), na mara ya *3* atapewa *REMOVE* moja kwa moja.`
+            : `🛡️ *Anti-Link is now OFF.*`,
+        };
+      }
       if (key === 'recording') {
         return {
           text: nextVal
@@ -2362,9 +2370,9 @@ export async function runCoreCommand(params: {
     };
   }
 
-  if (['gdp', 'pdp', 'pstatus', 'gstatus', 'thm', 'forward', 'vv', 'vv2', 'vo', 'viewonce', 'rvo', 'save', 'delete', 'kick', 'out', 'promote', 'demote', 'revoke', 'link', 'ginfo', 'mute', 'unmute', 'tagall', 'everyone', 'hidetag', 'tag', 'updategname', 'updategdesc', 'poll', 'vote', 'vote2', 'requests', 'accept', 'acceptall', 'reject', 'rejectall', 'join', 'invite', 'newgc', 'gcpp', 'end', 'block', 'unblock', 'leave', 'fullpp', 'status', 'status2', 'follow', 'follow2', 'getpp', 'cpp', 'id', 'getlid', 'caption', 'privacy', 'getprivacy', 'blocklist', 'getbio', 'setname', 'updatebio', 'setonline', 'setppall', 'groupsprivacy'].includes(cmd)) {
+  if (['gdp', 'pdp', 'pstatus', 'gstatus', 'thm', 'forward', 'vv', 'vv2', 'vo', 'viewonce', 'rvo', 'save', 'delete', 'kick', 'out', 'promote', 'demote', 'revoke', 'link', 'ginfo', 'mute', 'unmute', 'locktime', 'unlocktime', 'tagall', 'everyone', 'hidetag', 'tag', 'updategname', 'updategdesc', 'poll', 'vote', 'vote2', 'requests', 'accept', 'acceptall', 'reject', 'rejectall', 'join', 'invite', 'newgc', 'gcpp', 'end', 'block', 'unblock', 'leave', 'fullpp', 'status', 'status2', 'follow', 'follow2', 'getpp', 'cpp', 'id', 'getlid', 'caption', 'privacy', 'getprivacy', 'blocklist', 'getbio', 'setname', 'updatebio', 'setonline', 'setppall', 'groupsprivacy'].includes(cmd)) {
     return {
-      text: `Run *${p}${cmd}* directly inside a WhatsApp chat (reply to an image for *.gdp* / *.pdp* / *.thm*, or photo/video/audio/text for *.pstatus* / *.gstatus*).`,
+      text: `Run *${p}${cmd}* directly inside a WhatsApp chat (e.g. *${p}locktime 13:02*, *${p}unlocktime 06:00*, *${p}antilink on*).`,
     };
   }
 
@@ -2726,7 +2734,20 @@ async function sendChatPresenceSafe(
 }
 
 const STATUS_LIKE_EMOJIS = ['❤️', '🔥', '👍', '😍', '👏', '✨'];
-const LINK_REGEX = /(https?:\/\/|www\.|chat\.whatsapp\.com\/|wa\.me\/|t\.me\/|whatsapp\.com\/channel\/)/i;
+
+function extractMessageLinkTarget(msg: WAMessage, fallbackText: string): string {
+  const m = normalizeMessageContent(msg.message) || unwrapMessage(msg.message);
+  const ext = m?.extendedTextMessage as (proto.Message.IExtendedTextMessage & { canonicalUrl?: string | null }) | null | undefined;
+  const parts = [fallbackText];
+  if (ext?.matchedText) parts.push(ext.matchedText);
+  if (ext?.canonicalUrl) parts.push(ext.canonicalUrl);
+  if (ext?.title) parts.push(ext.title);
+  if (ext?.description) parts.push(ext.description);
+  if (m?.imageMessage?.caption) parts.push(m.imageMessage.caption);
+  if (m?.videoMessage?.caption) parts.push(m.videoMessage.caption);
+  if (m?.documentMessage?.caption) parts.push(m.documentMessage.caption);
+  return parts.filter(Boolean).join(' ');
+}
 
 // Bounded per-session cache for invisible private-DM status viewing (.unstatus list / .unstatus view <n>)
 interface StealthStatusEntry {
@@ -2745,6 +2766,18 @@ function rememberStealthStatus(sessionPhone: string, entry: StealthStatusEntry):
   filtered.unshift(entry);
   if (filtered.length > UNSTATUS_CACHE_LIMIT) filtered.length = UNSTATUS_CACHE_LIMIT;
   stealthStatusStore.set(sessionPhone, filtered);
+}
+
+const processedStatusIds = new Set<string>();
+function markStatusProcessed(sessionPhone: string, id: string): boolean {
+  const key = `${sessionPhone}:${id}`;
+  if (processedStatusIds.has(key)) return false;
+  processedStatusIds.add(key);
+  if (processedStatusIds.size > 1000) {
+    const oldest = processedStatusIds.values().next().value;
+    if (oldest) processedStatusIds.delete(oldest);
+  }
+  return true;
 }
 
 export async function handleWhatsAppMessage(params: {
@@ -2811,29 +2844,35 @@ export async function handleWhatsAppMessage(params: {
   // Auto-view & auto-like WhatsApp Status updates asynchronously (never block DM/group commands!)
   if (remoteJid === 'status@broadcast') {
     if (msg.key.fromMe || !msg.key.id) return;
+    const statusTs = Number(msg.messageTimestamp || 0);
+    if (statusTs > 0 && Date.now() / 1000 - statusTs > 86_400) return;
+
     const statusInner = normalizeMessageContent(msg.message) || unwrapMessage(msg.message);
     if (
       !statusInner ||
       statusInner.protocolMessage ||
       statusInner.senderKeyDistributionMessage ||
-      statusInner.reactionMessage
+      statusInner.reactionMessage ||
+      statusInner.encReactionMessage ||
+      statusInner.pollUpdateMessage
     ) {
       return;
     }
-    const hasRealStatusContent = Boolean(
-      statusInner.imageMessage ||
-      statusInner.videoMessage ||
-      statusInner.audioMessage ||
-      statusInner.extendedTextMessage ||
-      statusInner.conversation
+    const hasRealStatusContent = Object.keys(statusInner).some(
+      (k) => k !== 'messageContextInfo' && Boolean((statusInner as Record<string, unknown>)[k])
     );
     if (!hasRealStatusContent) return;
+    if (!markStatusProcessed(sessionPhone, msg.key.id)) return;
 
     void (async () => {
       const keyAlt = msg.key as WAMessageKey & { participantAlt?: string };
-      const statusParticipant = keyAlt.participantAlt || msg.key.participant || '';
-      const resolvedStatusPn = await resolveLidToPnJid(sock, statusParticipant);
-      const displaySender = (resolvedStatusPn || statusParticipant).split('@')[0].split(':')[0] || 'unknown';
+      const rawParticipant = msg.key.participant || '';
+      const altParticipant = keyAlt.participantAlt || '';
+      const statusParticipant = altParticipant || rawParticipant;
+      const resolvedStatusPn =
+        (isValidHumanPnJid(altParticipant) ? jidNormalizedUser(altParticipant) : null) ||
+        (await resolveLidToPnJid(sock, rawParticipant || statusParticipant));
+      const displaySender = (resolvedStatusPn || statusParticipant || rawParticipant).split('@')[0].split(':')[0] || 'unknown';
 
       if (settings.unstatus) {
         const kind: StealthStatusEntry['kind'] = statusInner.imageMessage
@@ -2861,36 +2900,51 @@ export async function handleWhatsAppMessage(params: {
 
       if (settings.offline) return;
 
+      const viewParticipant = rawParticipant || resolvedStatusPn || altParticipant || undefined;
       if (settings.statusview || settings.statuslike) {
-        await sock.readMessages([msg.key]).catch(() => {});
+        try {
+          await sock.sendReceipt('status@broadcast', viewParticipant, [msg.key.id!], 'read');
+          if (settings.statusview) {
+            onLog(`[${sessionPhone}] Auto-viewed status from +${displaySender}`);
+          }
+        } catch (viewErr1: unknown) {
+          try {
+            await sock.readMessages([msg.key]);
+            if (settings.statusview) {
+              onLog(`[${sessionPhone}] Auto-viewed status (fallback) from +${displaySender}`);
+            }
+          } catch (viewErr2: unknown) {
+            onLog(
+              `[${sessionPhone}] Status-view failed for +${displaySender}: ${
+                viewErr2 instanceof Error ? viewErr2.message : viewErr1 instanceof Error ? viewErr1.message : String(viewErr2)
+              }`
+            );
+          }
+        }
       }
+
       if (settings.statuslike) {
-        const authorParticipant = msg.key.participant || statusParticipant;
+        const authorParticipant = rawParticipant || altParticipant;
         if (!authorParticipant && !resolvedStatusPn) return;
 
         const ownPn = `${sessionPhone}@s.whatsapp.net`;
         const ownIdPn = sock.user?.id && isValidHumanPnJid(sock.user.id) ? jidNormalizedUser(sock.user.id) : ownPn;
         const ownLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
 
-        // Primary list matches the author's exact addressing mode (@lid or PN) to avoid sender-key mismatch in Baileys v7
+        // Include both PN & LID JIDs so USync device lookup finds the author regardless of addressing mode
         const primaryList = new Set<string>();
-        if (authorParticipant && authorParticipant.endsWith('@lid') && ownLid) {
-          primaryList.add(jidNormalizedUser(authorParticipant));
-          primaryList.add(ownLid);
-        } else {
-          if (resolvedStatusPn && isValidHumanPnJid(resolvedStatusPn)) {
-            primaryList.add(jidNormalizedUser(resolvedStatusPn));
-          } else if (authorParticipant) {
-            primaryList.add(jidNormalizedUser(authorParticipant));
-          }
-          primaryList.add(ownIdPn);
+        if (authorParticipant) primaryList.add(jidNormalizedUser(authorParticipant));
+        if (resolvedStatusPn && isValidHumanPnJid(resolvedStatusPn)) {
+          primaryList.add(jidNormalizedUser(resolvedStatusPn));
         }
+        primaryList.add(ownIdPn);
+        if (ownLid) primaryList.add(ownLid);
 
         const fallbackList = new Set<string>();
         if (resolvedStatusPn && isValidHumanPnJid(resolvedStatusPn)) {
           fallbackList.add(jidNormalizedUser(resolvedStatusPn));
-        } else if (statusParticipant && isValidHumanPnJid(statusParticipant)) {
-          fallbackList.add(jidNormalizedUser(statusParticipant));
+        } else if (authorParticipant) {
+          fallbackList.add(jidNormalizedUser(authorParticipant));
         }
         fallbackList.add(ownIdPn);
 
@@ -2903,21 +2957,23 @@ export async function handleWhatsAppMessage(params: {
         };
 
         const sendStatusReact = async (list: string[]) => {
-          await sock.sendMessage(
+          const sent = await sock.sendMessage(
             'status@broadcast',
             { react: { text: emoji, key: reactKey } },
             { statusJidList: list }
           );
+          rememberBotSentId(sent?.key?.id);
         };
 
+        const pArr = Array.from(primaryList).filter(Boolean);
+        const fArr = Array.from(fallbackList).filter(Boolean);
         try {
-          await sendStatusReact(Array.from(primaryList).filter(Boolean));
+          await sendStatusReact(pArr);
           onLog(`[${sessionPhone}] Auto-liked status from +${displaySender} (${emoji})`);
         } catch (err1: unknown) {
           try {
-            const fb = Array.from(fallbackList).filter(Boolean);
-            if (fb.length > 0 && fb.join(',') !== Array.from(primaryList).filter(Boolean).join(',')) {
-              await sendStatusReact(fb);
+            if (fArr.length > 0 && fArr.join(',') !== pArr.join(',')) {
+              await sendStatusReact(fArr);
               onLog(`[${sessionPhone}] Auto-liked status (fallback) from +${displaySender} (${emoji})`);
               return;
             }
@@ -3213,6 +3269,8 @@ export async function handleWhatsAppMessage(params: {
 
   if (!text) return;
 
+  const linkTargetText = isGroupChat ? extractMessageLinkTarget(msg, text) : text;
+
   // Defensive Group Security guard (.gcsecurity): activity tracking, anti-spam flood, link guard, warnings & admin alerts
   if (isGroupChat) {
     const gcCfg = gcSecurity.getConfig(remoteJid);
@@ -3225,7 +3283,7 @@ export async function handleWhatsAppMessage(params: {
       remoteJid,
       senderJid,
       senderNumber,
-      text,
+      text: linkTargetText || text,
       isAdminOrOwner: isAdminForGuard,
       sessionPhone,
       onLog,
@@ -3233,8 +3291,8 @@ export async function handleWhatsAppMessage(params: {
     if (blockedBySecurity) return;
   }
 
-  // Anti-link guard in groups — deletes offending link messages from non-admins
-  if (settings.antilink && isGroupChat && !isOwner && text && LINK_REGEX.test(text)) {
+  // Anti-link guard in groups — deletes ANY link, warns 2x, and removes user on the 3rd strike
+  if (settings.antilink && isGroupChat && !isOwner && !msg.key.fromMe && linkTargetText && ANY_LINK_REGEX.test(linkTargetText)) {
     const senderIsAdmin = await isGroupAdminUser(sock, remoteJid, Array.from(senderCandidates));
     if (!senderIsAdmin) {
       let deleted = false;
@@ -3244,16 +3302,40 @@ export async function handleWhatsAppMessage(params: {
       } catch {
         deleted = false;
       }
-      const mentionTarget = msg.key.participant || senderJid;
-      await sock
-        .sendMessage(remoteJid, {
-          text: deleted
-            ? `🚫 @${senderNumber} links are not allowed here — message deleted.`
-            : `🚫 @${senderNumber} links are not allowed here. _(Make bot an admin to auto-delete messages.)_`,
-          mentions: mentionTarget ? [mentionTarget] : [],
-        })
-        .catch(() => {});
-      onLog(`[${sessionPhone}] Anti-Link ${deleted ? 'deleted' : 'warned'} link from ${senderNumber} in ${remoteJid}`);
+      const targetJid = msg.key.participant || senderJid;
+      const strikeRes = gcSecurity.recordAntiLinkStrike(remoteJid, senderNumber);
+
+      if (strikeRes.shouldRemove && targetJid) {
+        let kicked = false;
+        try {
+          await sock.groupParticipantsUpdate(remoteJid, [targetJid], 'remove');
+          kicked = true;
+          gcSecurity.resetAntiLinkStrike(remoteJid, senderNumber);
+          gcSecurity.recordKick(remoteJid, senderNumber, 'Auto-removed on 3rd anti-link strike');
+        } catch {
+          kicked = false;
+        }
+        await sock
+          .sendMessage(remoteJid, {
+            text: kicked
+              ? `🚫 *ANTI-LINK (3/3 — REMOVED)*\n\n@${senderNumber} ametolewa kwenye group kwa kutuma link mara 3 licha ya kuonywa mara mbili.`
+              : `🚫 *ANTI-LINK (3/3 — MAX WARNINGS)*\n\n@${senderNumber} ametuma link mara 3! _(Mpe bot uadmin ili aweze kufuta na kutoa remove moja kwa moja.)_`,
+            mentions: [targetJid],
+          })
+          .catch(() => {});
+        onLog(`[${sessionPhone}] Anti-Link 3/3 ${kicked ? 'removed' : 'max-warned'} +${senderNumber} in ${remoteJid}`);
+      } else {
+        await sock
+          .sendMessage(remoteJid, {
+            text:
+              strikeRes.strike === 1
+                ? `⚠️ *ANTI-LINK (Warning 1/3)*\n\n@${senderNumber}, link haziruhusiwi kwenye group hili! ${deleted ? 'Ujumbe wako umefutwa.' : '_(Mpe bot uadmin kufuta SMS.)_'}\n_Onyo la 1 kati ya 3 — ukifika mara 3 utapewa REMOVE._`
+                : `🚨 *ANTI-LINK (Warning 2/3)*\n\n@${senderNumber}, hii ni *warning ya mwisho*! ${deleted ? 'Ujumbe umefutwa.' : ''}\n_Ukituma link tena mara ya 3 utapewa *REMOVE* moja kwa moja!_`,
+            mentions: targetJid ? [targetJid] : [],
+          })
+          .catch(() => {});
+        onLog(`[${sessionPhone}] Anti-Link warning ${strikeRes.strike}/3 -> +${senderNumber} in ${remoteJid}`);
+      }
       return;
     }
   }
@@ -3450,6 +3532,52 @@ export async function handleWhatsAppMessage(params: {
     await sock.sendMessage(
       remoteJid,
       { text: `🔒 *Owner Only:* Only the bot owner (+${settings.ownerNumber}) can use *${prefix}${cmd}*.` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  // Allow Group Admins (for their group) or Bot Owner (global) to control .antilink
+  if (cmd === 'antilink' && !isOwner) {
+    if (!isGroupChat) {
+      await sock.sendMessage(
+        remoteJid,
+        { text: `🔒 *Owner Only:* Tumia *${prefix}antilink on/off* ndani ya group ukiwa Admin au kama Owner.` },
+        { quoted: msg }
+      );
+      return;
+    }
+    const senderIsAdmin = await isGroupAdminUser(sock, remoteJid, Array.from(senderCandidates));
+    if (!senderIsAdmin) {
+      await sock.sendMessage(
+        remoteJid,
+        { text: `⛔ *Huna ruhusa.* Command ya *${prefix}antilink* ni ya *Group Admin* au *Owner* tu.` },
+        { quoted: msg }
+      );
+      return;
+    }
+    const current = gcSecurity.getConfig(remoteJid);
+    const arg = (args[0] || '').toLowerCase();
+    const nextVal =
+      arg === 'on' || arg === 'true'
+        ? true
+        : arg === 'off' || arg === 'false'
+        ? false
+        : !(current.enabled && current.antilink);
+    gcSecurity.setConfigFlag(remoteJid, senderNumber, {
+      enabled: nextVal ? true : current.enabled,
+      antilink: nextVal,
+      autokick: true,
+      maxWarnings: 3,
+    });
+    await sock.sendMessage(
+      remoteJid,
+      {
+        text: nextVal
+          ? `🛡️ *GROUP ANTI-LINK ON!*\n• Bot itafuta SMS yenye *link yoyote* kwenye group hili.\n• Mtu atapewa *Warning mara 2* (1/3, 2/3), na mara ya *3* atapewa *REMOVE* moja kwa moja.`
+          : `🛡️ *GROUP ANTI-LINK OFF!*`,
+        contextInfo,
+      },
       { quoted: msg }
     );
     return;
@@ -4299,6 +4427,106 @@ export async function handleWhatsAppMessage(params: {
       await sock.sendMessage(
         remoteJid,
         { text: `Group is now *${cmd === 'mute' ? 'muted (admins only)' : 'unmuted'}*.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (cmd === 'locktime' || cmd === 'unlocktime') {
+      const canManage =
+        isOwner || (await isGroupAdminUser(sock, remoteJid, Array.from(senderCandidates)));
+      if (!canManage) {
+        await sock.sendMessage(
+          remoteJid,
+          { text: `⛔ *Huna ruhusa.* Command ya *${prefix}${cmd}* ni ya *Group Admin* au *Owner* tu.` },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      const arg = (args[0] || '').trim();
+      const isLock = cmd === 'locktime';
+      const currentNow = getCurrentZoneDateTime();
+
+      if (!arg || arg.toLowerCase() === 'status') {
+        const sched = groupSchedule.getSchedule(sessionPhone, remoteJid);
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: [
+              `⏰ *GROUP AUTO LOCK / UNLOCK*`,
+              `• Saa ya sasa (${currentNow.timeZone}): *${currentNow.timeStr}*`,
+              `• 🔒 Locktime: *${sched?.lockTime || 'OFF'}*`,
+              `• 🔓 Unlocktime: *${sched?.unlockTime || 'OFF'}*`,
+              ``,
+              `*Matumizi:*`,
+              `• *${prefix}locktime 13:02* — funga GC kila siku saa 13:02`,
+              `• *${prefix}unlocktime 06:00* — fungua GC kila siku saa 06:00`,
+              `• *${prefix}locktime off* / *${prefix}unlocktime off* — kuzima`,
+            ].join('\n'),
+            contextInfo,
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      if (['off', 'disable', 'stop', 'clear', 'none', '0'].includes(arg.toLowerCase())) {
+        const updated = isLock
+          ? await groupSchedule.setLockTime(sessionPhone, remoteJid, null)
+          : await groupSchedule.setUnlockTime(sessionPhone, remoteJid, null);
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: isLock
+              ? `🔓 *LOCKTIME OFF!* Kufunga group kiotomatiki kumezimwa.\n• Unlocktime: *${updated?.unlockTime || 'OFF'}*`
+              : `🔒 *UNLOCKTIME OFF!* Kufungua group kiotomatiki kumezimwa.\n• Locktime: *${updated?.lockTime || 'OFF'}*`,
+            contextInfo,
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      const parsedTime = parseTimeHHMM(arg);
+      if (!parsedTime) {
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: `⚠️ Muda si sahihi (*${arg}*). Tumia saa 24 (*HH:MM*), mfano:\n• *${prefix}${cmd} 13:02*\n• *${prefix}${cmd} off*`,
+            contextInfo,
+          },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      const updated = isLock
+        ? await groupSchedule.setLockTime(sessionPhone, remoteJid, parsedTime)
+        : await groupSchedule.setUnlockTime(sessionPhone, remoteJid, parsedTime);
+
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: isLock
+            ? [
+                `🔒 *LOCKTIME IMEWEKWA!*`,
+                `• Muda wa kufunga kila siku: *${parsedTime}* _(${currentNow.timeZone})_`,
+                `• Unlocktime: *${updated?.unlockTime || 'OFF'}*`,
+                `• Saa ya sasa: *${currentNow.timeStr}*`,
+                ``,
+                `_Hakikisha bot ni *Admin* wa group. Kuzima piga *${prefix}locktime off*._`,
+              ].join('\n')
+            : [
+                `🔓 *UNLOCKTIME IMEWEKWA!*`,
+                `• Muda wa kufungua kila siku: *${parsedTime}* _(${currentNow.timeZone})_`,
+                `• Locktime: *${updated?.lockTime || 'OFF'}*`,
+                `• Saa ya sasa: *${currentNow.timeStr}*`,
+                ``,
+                `_Hakikisha bot ni *Admin* wa group. Kuzima piga *${prefix}unlocktime off*._`,
+              ].join('\n'),
+          contextInfo,
+        },
         { quoted: msg }
       );
       return;
@@ -5514,6 +5742,97 @@ export async function handleWhatsAppMessage(params: {
     return;
   }
 
+  // --- FAST LIVE .play / .song / .ytmp3 (quoted "Downloading: <title>" + direct playable audio) ---
+  if (['play', 'song', 'ytmp3', 'ytdl'].includes(cmd) && !pluginLoader.hasPlugin(cmd)) {
+    if (!rawArgs) {
+      const m = await sock
+        .sendMessage(
+          remoteJid,
+          { text: `Usage: *${prefix}${cmd} <song name or YouTube URL>*`, linkPreview: null },
+          { quoted: msg }
+        )
+        .catch(() => undefined);
+      rememberBotSentId(m?.key?.id);
+      return;
+    }
+
+    const tracks = await searchYouTube(rawArgs, 1);
+    const track = tracks[0];
+    if (!track) {
+      const m = await sock
+        .sendMessage(
+          remoteJid,
+          { text: `❌ Could not find "*${rawArgs}*". Try adding the artist name.`, linkPreview: null },
+          { quoted: msg }
+        )
+        .catch(() => undefined);
+      rememberBotSentId(m?.key?.id);
+      return;
+    }
+
+    const displayTitle =
+      track.author && !track.title.toLowerCase().includes(track.author.toLowerCase())
+        ? `${track.author} - ${track.title}`
+        : track.title;
+
+    const dlPromise = downloadYouTube(rawArgs, 'audio', track);
+    const statusMsg = await sock
+      .sendMessage(
+        remoteJid,
+        { text: `*Downloading:* _${displayTitle}_`, linkPreview: null },
+        { quoted: msg }
+      )
+      .catch(() => undefined);
+    rememberBotSentId(statusMsg?.key?.id);
+
+    const res = await dlPromise;
+    if ('error' in res) {
+      const errM = await sock
+        .sendMessage(
+          remoteJid,
+          {
+            text: `❌ ${res.error}${res.fallbackUrl ? `\n${res.fallbackUrl}` : ''}`,
+            linkPreview: null,
+          },
+          { quoted: msg }
+        )
+        .catch(() => undefined);
+      rememberBotSentId(errM?.key?.id);
+      return;
+    }
+
+    const ext = res.mimetype.includes('mp4') ? 'm4a' : res.mimetype.includes('ogg') ? 'ogg' : 'mp3';
+    const cleanFileBase =
+      (res.title || displayTitle || 'audio').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 64) || 'audio';
+
+    const sentAudio = await sock
+      .sendMessage(
+        remoteJid,
+        {
+          audio: res.buffer ? res.buffer : { url: res.url },
+          mimetype: res.mimetype,
+          ptt: false,
+          fileName: `${cleanFileBase}.${ext}`,
+        },
+        { quoted: msg }
+      )
+      .catch(async () =>
+        sock
+          .sendMessage(
+            remoteJid,
+            { text: `🎵 *${res.title}*\n${res.url}`, linkPreview: null },
+            { quoted: msg }
+          )
+          .catch(() => undefined)
+      );
+    rememberBotSentId(sentAudio?.key?.id);
+
+    if (!settings.offline && (settings.autotyping || settings.recording)) {
+      void sendChatPresenceSafe(sock, 'paused', remoteJid, senderAlt);
+    }
+    return;
+  }
+
   // --- STANDALONE PLUGINS (/plugins/*.mjs) — isolated in try/catch so a plugin error never crashes the bot ---
   if (pluginLoader.hasPlugin(cmd)) {
     const pluginExec = await pluginLoader.executeLive(cmd, {
@@ -5633,13 +5952,17 @@ export async function handleWhatsAppMessage(params: {
       .catch(async () => sendTextResilient(`${result.text}${result.videoUrl ? `\n${result.videoUrl}` : ''}`));
     rememberBotSentId(m?.key?.id);
   } else if (result.audioUrl || result.audioBuffer) {
+    const resolvedMime =
+      result.mimetype || (result.audioUrl?.endsWith('.ogg') ? 'audio/ogg; codecs=opus' : 'audio/mpeg');
+    const ext = resolvedMime.includes('mp4') ? 'm4a' : resolvedMime.includes('ogg') ? 'ogg' : 'mp3';
     const m = await sock
       .sendMessage(
         remoteJid,
         {
           audio: result.audioBuffer ? result.audioBuffer : { url: result.audioUrl! },
-          mimetype: result.mimetype || (result.audioUrl?.endsWith('.ogg') ? 'audio/ogg; codecs=opus' : 'audio/mpeg'),
+          mimetype: resolvedMime,
           ptt: cmd === 'tts',
+          fileName: `${settings.botName}_${cmd}.${ext}`,
           contextInfo,
         },
         { quoted: msg }

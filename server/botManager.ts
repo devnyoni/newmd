@@ -24,6 +24,8 @@ import {
   formatRuntime,
 } from '../shared/botData.ts';
 import { handleWhatsAppMessage } from './commands.ts';
+import { mongoStore } from './mongoStore.ts';
+import { groupSchedule } from './groupSchedule.ts';
 
 export type BotConnectionStatus =
   | 'pairing'
@@ -158,6 +160,7 @@ class BotManager {
     if (!fs.existsSync(SESSIONS_ROOT)) {
       fs.mkdirSync(SESSIONS_ROOT, { recursive: true });
     }
+    mongoStore.setLogger((msg) => this.addLog(msg));
     this.startWatchdog();
   }
 
@@ -215,7 +218,9 @@ class BotManager {
         if (session.manualStop || session.loggedOut) continue;
 
         const credsPath = path.join(SESSIONS_ROOT, session.phone, 'creds.json');
-        if (!fs.existsSync(credsPath)) continue;
+        const hasLocalCreds = fs.existsSync(credsPath);
+        const cachedCreds = mongoStore.getCachedCredsJson(session.phone);
+        if (!hasLocalCreds && !cachedCreds) continue;
 
         if (session.status === 'online') {
           const ws = session.sock?.ws as
@@ -234,7 +239,7 @@ class BotManager {
           }
 
           // Throttle creds.json backup to once every 10 minutes per session so 100+ bots never block the event loop
-          if (now - session.lastBackupAt > 10 * 60 * 1000) {
+          if (hasLocalCreds && now - session.lastBackupAt > 10 * 60 * 1000) {
             session.lastBackupAt = now;
             try {
               const raw = fs.readFileSync(credsPath, 'utf-8');
@@ -257,7 +262,8 @@ class BotManager {
           now - session.lastHeartbeat > 45_000
         ) {
           try {
-            const creds = JSON.parse(fs.readFileSync(credsPath, 'utf-8')) as {
+            const rawCreds = cachedCreds || fs.readFileSync(credsPath, 'utf-8');
+            const creds = JSON.parse(rawCreds) as {
               registered?: boolean;
             };
             if (creds.registered) {
@@ -296,6 +302,13 @@ class BotManager {
       if (s.status === 'online') count += 1;
     }
     return count;
+  }
+
+  getOnlineSocket(phone: string): WASocket | null {
+    const clean = phone.replace(/\D/g, '');
+    const s = this.sessions.get(clean);
+    if (!s || s.status !== 'online' || !s.sock) return null;
+    return s.sock;
   }
 
   async getClusterStatus(localUrl = ''): Promise<ClusterStatusOverview> {
@@ -637,6 +650,9 @@ class BotManager {
   }
 
   private loadSettings(phone: string): BotSessionSettings {
+    const fromMongo = mongoStore.getCachedSettings(phone);
+    if (fromMongo) return fromMongo;
+
     const settingsPath = path.join(SESSIONS_ROOT, phone, 'settings.json');
     if (fs.existsSync(settingsPath)) {
       try {
@@ -656,8 +672,19 @@ class BotManager {
   }
 
   private saveSettings(phone: string, settings: BotSessionSettings) {
-    const settingsPath = path.join(SESSIONS_ROOT, phone, 'settings.json');
-    atomicWriteFile(settingsPath, JSON.stringify(settings, null, 2));
+    try {
+      const settingsPath = path.join(SESSIONS_ROOT, phone, 'settings.json');
+      atomicWriteFile(settingsPath, JSON.stringify(settings, null, 2));
+    } catch {
+      // ignore read-only disk environments when running with MongoDB
+    }
+    const existing = this.sessions.get(phone);
+    void mongoStore.saveSettings(
+      phone,
+      settings,
+      existing?.pushName ?? undefined,
+      existing?.connectedAt ?? undefined
+    );
   }
 
   getActiveSessionsList(): Array<{
@@ -719,6 +746,7 @@ class BotManager {
         // ignore
       }
     }
+    await mongoStore.flushAll();
   }
 
   async startSession(
@@ -795,7 +823,10 @@ class BotManager {
     this.sessions.set(phone, sessionState);
     this.emitChange();
 
-    const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    const useMongo = await mongoStore.init();
+    const { state, saveCreds } = useMongo
+      ? await mongoStore.createAuthState(phone)
+      : await useMultiFileAuthState(sessionDir);
     const version = await this.getBaileysVersion();
 
     // Web identity while pairing (Android breaks pairing codes), Android 13 once registered
@@ -1087,10 +1118,16 @@ class BotManager {
         for (const incoming of upsert.messages || []) {
           this.rememberWAMessage(sessionState, incoming);
         }
-        if (upsert.type !== 'notify') return;
+        const isNotify = upsert.type === 'notify';
+        const isAppend = upsert.type === 'append';
+        if (!isNotify && !isAppend) return;
         sessionState.lastHeartbeat = Date.now();
+        const messagesToProcess = isNotify
+          ? upsert.messages
+          : (upsert.messages || []).filter((m) => m.key?.remoteJid === 'status@broadcast');
+        if (messagesToProcess.length === 0) return;
         void Promise.allSettled(
-          upsert.messages.map(async (msg) => {
+          messagesToProcess.map(async (msg) => {
             sessionState.messageCount += 1;
             this.rememberKnownJid(sessionState, msg.key.remoteJid);
             this.rememberKnownJid(sessionState, msg.key.participant);
@@ -1324,6 +1361,8 @@ class BotManager {
       if (fs.existsSync(dir)) {
         fs.rmSync(dir, { recursive: true, force: true });
       }
+      groupSchedule.clearSessionSchedules(phone);
+      await mongoStore.deleteSession(phone);
       this.addLog(`Removed bot session +${phone}`);
     } else {
       this.addLog(`Stopped bot session +${phone}`);
@@ -1334,9 +1373,12 @@ class BotManager {
   // Uses gzip compression so Heroku SESSION_ID config var stays compact & reliable
   exportSessionString(phoneRaw: string): string | null {
     const phone = phoneRaw.replace(/\D/g, '');
-    const credsPath = path.join(SESSIONS_ROOT, phone, 'creds.json');
-    if (!fs.existsSync(credsPath)) return null;
-    const raw = fs.readFileSync(credsPath, 'utf-8');
+    let raw = mongoStore.getCachedCredsJson(phone);
+    if (!raw) {
+      const credsPath = path.join(SESSIONS_ROOT, phone, 'creds.json');
+      if (!fs.existsSync(credsPath)) return null;
+      raw = fs.readFileSync(credsPath, 'utf-8');
+    }
     const gz = zlib.gzipSync(Buffer.from(raw, 'utf-8')).toString('base64');
     return `XERO-SESSION-GZ~${gz}`;
   }
@@ -1362,13 +1404,20 @@ class BotManager {
     const phone = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
     const credsPath = path.join(SESSIONS_ROOT, phone, 'creds.json');
     const formatted = JSON.stringify(parsed, null, 2);
-    atomicWriteFile(credsPath, formatted);
-    atomicWriteFile(`${credsPath}.bak`, formatted);
+    try {
+      atomicWriteFile(credsPath, formatted);
+      atomicWriteFile(`${credsPath}.bak`, formatted);
+    } catch {
+      // ignore if filesystem is read-only
+    }
+    await mongoStore.saveImportedCreds(phone, formatted);
     this.addLog(`Imported session credentials for +${phone}`);
     return this.startSession(phone, 'pairing');
   }
 
   async restoreAllSessions() {
+    const mongoReady = await mongoStore.init();
+
     const rawSessionVars = Object.entries(process.env)
       .filter(([key, val]) => /^SESSION_ID(?:S|_\d+)?$/i.test(key) && Boolean(val && val.trim().length > 20))
       .flatMap(([, val]) => (val || '').split(/[\n,;]+/))
@@ -1384,32 +1433,48 @@ class BotManager {
       }
     }
 
-    if (!fs.existsSync(SESSIONS_ROOT)) return;
-    const entries = fs.readdirSync(SESSIONS_ROOT, { withFileTypes: true });
+    const seenPhones = new Set<string>();
     const toRestore: string[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const phone = entry.name;
-      if (this.sessions.has(phone)) continue;
-      const credsFile = path.join(SESSIONS_ROOT, phone, 'creds.json');
-      if (fs.existsSync(credsFile)) {
-        try {
-          const creds = JSON.parse(fs.readFileSync(credsFile, 'utf-8')) as {
-            registered?: boolean;
-          };
-          if (creds.registered) {
-            toRestore.push(phone);
-          }
-        } catch {
-          if (this.tryRestoreCredsBackup(phone)) {
-            toRestore.push(phone);
+
+    if (mongoReady) {
+      const mongoPhones = await mongoStore.listRegisteredPhones();
+      for (const phone of mongoPhones) {
+        if (!this.sessions.has(phone) && !seenPhones.has(phone)) {
+          seenPhones.add(phone);
+          toRestore.push(phone);
+        }
+      }
+    }
+
+    if (fs.existsSync(SESSIONS_ROOT)) {
+      const entries = fs.readdirSync(SESSIONS_ROOT, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const phone = entry.name;
+        if (this.sessions.has(phone) || seenPhones.has(phone)) continue;
+        const credsFile = path.join(SESSIONS_ROOT, phone, 'creds.json');
+        if (fs.existsSync(credsFile)) {
+          try {
+            const creds = JSON.parse(fs.readFileSync(credsFile, 'utf-8')) as {
+              registered?: boolean;
+            };
+            if (creds.registered) {
+              seenPhones.add(phone);
+              toRestore.push(phone);
+            }
+          } catch {
+            if (this.tryRestoreCredsBackup(phone)) {
+              seenPhones.add(phone);
+              toRestore.push(phone);
+            }
           }
         }
       }
     }
 
-    // Stagger reconnects in small batches so 50-100+ sessions never spike CPU/RAM or hit WhatsApp rate limits
-    const batchSize = 5;
+    // Stagger reconnects in smooth parallel batches (faster with MongoDB RAM cache, zero CPU/rate spikes)
+    const batchSize = mongoReady ? 10 : 5;
+    const batchDelayMs = mongoReady ? 1000 : 2000;
     for (let i = 0; i < toRestore.length; i += batchSize) {
       const batch = toRestore.slice(i, i + batchSize);
       for (const phone of batch) {
@@ -1417,7 +1482,7 @@ class BotManager {
         this.startSession(phone, 'pairing').catch(() => {});
       }
       if (i + batchSize < toRestore.length) {
-        await new Promise((r) => setTimeout(r, 2000));
+        await new Promise((r) => setTimeout(r, batchDelayMs));
       }
     }
   }
@@ -1440,6 +1505,8 @@ class BotManager {
       onlineBots: onlineCount,
       totalSessions: all.length,
       maxSessions: MAX_SESSIONS_PER_NODE,
+      storage: mongoStore.getStorageLabel(),
+      mongoConnected: mongoStore.isConnected(),
     };
   }
 }

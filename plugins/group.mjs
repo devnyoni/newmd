@@ -9,7 +9,7 @@ export default {
   category: "GROUP",
   isCategoryPack: true,
   commands: [
-    "kick", "promote", "demote", "mute", "unmute", "tagall",
+    "kick", "promote", "demote", "mute", "unmute", "locktime", "unlocktime", "tagall",
     "everyone", "hidetag", "tag", "ginfo", "link", "revoke",
     "delete", "poll", "vote", "gstatus", "gdp", "requests",
     "accept", "acceptall", "reject", "rejectall", "updategname", "updategdesc",

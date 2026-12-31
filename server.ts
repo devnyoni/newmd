@@ -7,6 +7,7 @@ import { runCoreCommand } from './server/commands.ts';
 import { autoUpdater } from './server/autoUpdater.ts';
 import { pluginLoader } from './server/pluginLoader.ts';
 import { gcSecurity } from './server/gcSecurity.ts';
+import { groupSchedule } from './server/groupSchedule.ts';
 import { BOT_CONFIG, COMMAND_CATEGORIES, DEFAULT_SESSION_SETTINGS } from './shared/botData.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -63,6 +64,8 @@ async function startServer() {
       uptime: summary.serverRuntime,
       onlineBots: summary.onlineBots,
       totalSessions: summary.totalSessions,
+      storage: summary.storage,
+      mongoConnected: summary.mongoConnected,
     });
   });
 
@@ -373,6 +376,10 @@ async function startServer() {
     botManager.addLog(`XERO-MD server started on port ${PORT}`);
     autoUpdater.start((msg) => botManager.addLog(msg));
     pluginLoader.start((msg) => botManager.addLog(msg));
+    groupSchedule.start(
+      (phone) => botManager.getOnlineSocket(phone),
+      (msg) => botManager.addLog(msg)
+    );
     botManager.restoreAllSessions().catch(() => {});
 
     // Built-in self-ping keep-alive every 10 min (prevents Heroku Eco dyno sleeping after 30 min)
@@ -390,6 +397,7 @@ async function startServer() {
     botManager.addLog(`Received ${signal}; flushing sessions safely...`);
     autoUpdater.stop();
     pluginLoader.stop();
+    groupSchedule.stop();
     await botManager.flushAll();
     server.close(() => {
       process.exit(0);

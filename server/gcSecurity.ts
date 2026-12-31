@@ -39,7 +39,8 @@ const STORE_FILE = path.resolve(process.cwd(), 'data', 'gc-security.json');
 const MAX_LOGS_PER_GROUP = 30;
 const MAX_TRACKED_GROUPS = 500;
 const MAX_FLOOD_KEYS = 3000;
-const LINK_REGEX = /(https?:\/\/|www\.|chat\.whatsapp\.com\/|wa\.me\/|t\.me\/|whatsapp\.com\/channel\/)/i;
+export const ANY_LINK_REGEX =
+  /(?:https?:\/\/|ftp:\/\/|www\.|chat\.whatsapp\.com\/|whatsapp\.com\/|wa\.me\/|t\.me\/|youtu\.be\/|bit\.ly\/|tinyurl\.com\/|discord\.gg\/|fb\.watch\/|(?:^|[\s(>])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|co|me|tv|gg|ly|app|dev|site|xyz|info|biz|online|shop|store|club|tech|ai|tz|ke|ug|rw|za|ng|gh|uk|us|in|edu|gov|ac|cc|to|fm|link|click|top|live|pro|vip|page|bio|social)(?:\/[^\s]*)?(?=$|[\s),.!?<]))/i;
 
 function createDefaultConfig(): GroupSecurityConfig {
   return {
@@ -67,6 +68,7 @@ class GroupSecurityManager {
   private groups = new Map<string, GroupSecurityConfig>();
   private floodTracker = new Map<string, number[]>();
   private activeUsers = new Map<string, Set<string>>();
+  private antiLinkStrikes = new Map<string, number>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private loaded = false;
 
@@ -200,6 +202,28 @@ class GroupSecurityManager {
       return true;
     }
     return false;
+  }
+
+  recordAntiLinkStrike(groupJid: string, userNum: string): { strike: number; max: number; shouldRemove: boolean } {
+    const clean = userNum.replace(/\D/g, '') || userNum;
+    const key = `${groupJid}:${clean}`;
+    const next = (this.antiLinkStrikes.get(key) ?? 0) + 1;
+    this.antiLinkStrikes.set(key, next);
+    if (this.antiLinkStrikes.size > MAX_FLOOD_KEYS) {
+      const oldest = this.antiLinkStrikes.keys().next().value;
+      if (oldest) this.antiLinkStrikes.delete(oldest);
+    }
+    this.recordBlock(groupJid, 'LINK', clean, `Link blocked (warning ${Math.min(next, 3)}/3)`);
+    return {
+      strike: next,
+      max: 3,
+      shouldRemove: next >= 3,
+    };
+  }
+
+  resetAntiLinkStrike(groupJid: string, userNum: string): void {
+    const clean = userNum.replace(/\D/g, '') || userNum;
+    this.antiLinkStrikes.delete(`${groupJid}:${clean}`);
   }
 
   recordBlock(groupJid: string, kind: 'SPAM' | 'LINK', userNum: string, detail: string): void {
@@ -369,8 +393,45 @@ class GroupSecurityManager {
       return true;
     }
 
-    if (cfg.antilink && text && LINK_REGEX.test(text)) {
-      await handleViolation('LINK', 'Unauthorized link detected');
+    if (cfg.antilink && text && ANY_LINK_REGEX.test(text)) {
+      let deleted = false;
+      try {
+        await sock.sendMessage(remoteJid, { delete: msg.key });
+        deleted = true;
+      } catch {
+        deleted = false;
+      }
+      const res = this.recordAntiLinkStrike(remoteJid, senderNumber);
+      if (res.shouldRemove && targetJid) {
+        let kicked = false;
+        try {
+          await sock.groupParticipantsUpdate(remoteJid, [targetJid], 'remove');
+          kicked = true;
+          this.resetAntiLinkStrike(remoteJid, senderNumber);
+          this.recordKick(remoteJid, senderNumber, 'Auto-removed on 3rd anti-link strike');
+        } catch {
+          kicked = false;
+        }
+        await sock
+          .sendMessage(remoteJid, {
+            text: kicked
+              ? `🚫 *ANTI-LINK (3/3 — REMOVED)*\n\n@${senderNumber} ametolewa kwenye group kwa kutuma link mara 3 licha ya kuonywa mara mbili.`
+              : `🚫 *ANTI-LINK (3/3 — MAX WARNINGS)*\n\n@${senderNumber} ametuma link mara 3! _(Mpe bot uadmin ili aweze kufuta na kutoa remove moja kwa moja.)_`,
+            mentions: [targetJid],
+          })
+          .catch(() => {});
+      } else {
+        await sock
+          .sendMessage(remoteJid, {
+            text:
+              res.strike === 1
+                ? `⚠️ *ANTI-LINK (Warning 1/3)*\n\n@${senderNumber}, link haziruhusiwi kwenye group hili! ${deleted ? 'Ujumbe wako umefutwa.' : '_(Mpe bot uadmin kufuta SMS.)_'}\n_Onyo la 1 kati ya 3 — ukifika mara 3 utapewa REMOVE._`
+                : `🚨 *ANTI-LINK (Warning 2/3)*\n\n@${senderNumber}, hii ni *warning ya mwisho*! ${deleted ? 'Ujumbe umefutwa.' : ''}\n_Ukituma link tena mara ya 3 utapewa *REMOVE* moja kwa moja!_`,
+            mentions: targetJid ? [targetJid] : [],
+          })
+          .catch(() => {});
+      }
+      onLog(`[${sessionPhone}] Anti-Link strike ${res.strike}/3 -> +${senderNumber} in ${remoteJid}`);
       return true;
     }
 

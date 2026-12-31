@@ -51,10 +51,53 @@ async function fetchJson<T>(
   return (await res.json()) as T;
 }
 
+const NOTUBE_HOST_TTL_MS = 60 * 60 * 1000;
+let cachedNotubeServer: { num: string; expiresAt: number } | null = null;
+
+const SOUNDCLOUD_CLIENT_TTL_MS = 6 * 60 * 60 * 1000;
+let cachedSoundCloudClient: { id: string; expiresAt: number } | null = null;
+
+export function isValidMediaBuffer(buf: Buffer, expected: 'audio' | 'video' | 'any' = 'any'): boolean {
+  if (!buf || buf.length < 4096) return false;
+  const asciiHead = buf.subarray(0, 64).toString('latin1').trimStart().toLowerCase();
+  if (
+    asciiHead.startsWith('<!doctype') ||
+    asciiHead.startsWith('<html') ||
+    asciiHead.startsWith('{') ||
+    asciiHead.startsWith('not found')
+  ) {
+    return false;
+  }
+  const hasFtyp = buf.subarray(4, 8).toString('latin1') === 'ftyp';
+  const isId3 = buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33; // ID3
+  const isMpegSync = buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0; // MP3/AAC ADTS frame sync
+  const isOgg = buf.subarray(0, 4).toString('latin1') === 'OggS';
+  const isRiff = buf.subarray(0, 4).toString('latin1') === 'RIFF';
+  const isFlac = buf.subarray(0, 4).toString('latin1') === 'fLaC';
+  const isEbml = buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3; // WebM/MKV
+  if (expected === 'audio') {
+    return hasFtyp || isId3 || isMpegSync || isOgg || isRiff || isFlac || isEbml;
+  }
+  if (expected === 'video') {
+    return hasFtyp || isEbml || isRiff;
+  }
+  return hasFtyp || isId3 || isMpegSync || isOgg || isRiff || isFlac || isEbml;
+}
+
+export function detectAudioMimetype(buf: Buffer, fallbackExt = 'm4a'): string {
+  if (buf.subarray(4, 8).toString('latin1') === 'ftyp') return 'audio/mp4';
+  if ((buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) {
+    return 'audio/mpeg';
+  }
+  if (buf.subarray(0, 4).toString('latin1') === 'OggS') return 'audio/ogg; codecs=opus';
+  return fallbackExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+}
+
 export async function downloadToBuffer(
   url: string,
-  timeoutMs = 25_000,
-  extraHeaders: Record<string, string> = {}
+  timeoutMs = 15_000,
+  extraHeaders: Record<string, string> = {},
+  expectedMedia: 'audio' | 'video' | 'any' = 'any'
 ): Promise<Buffer | null> {
   try {
     const cleanUrl = url.replace(/&amp;/g, '&').replace(/\\u0026/g, '&');
@@ -64,35 +107,18 @@ export async function downloadToBuffer(
     });
     if (!res.ok) return null;
     const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (ct.includes('text/html')) return null;
+    if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) return null;
     const contentLen = parseInt(res.headers.get('content-length') || '0', 10);
     if (contentLen > MAX_BUFFER_BYTES) return null;
     const arrayBuf = await res.arrayBuffer();
     if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_BUFFER_BYTES) return null;
-    return Buffer.from(arrayBuf);
+    const buf = Buffer.from(arrayBuf);
+    if (expectedMedia !== 'any' && !isValidMediaBuffer(buf, expectedMedia)) {
+      return null;
+    }
+    return buf;
   } catch {
     return null;
-  }
-}
-
-async function convertBufferToMp3(input: Buffer, ext = 'm4a'): Promise<Buffer | null> {
-  const id = crypto.randomBytes(6).toString('hex');
-  const inPath = path.join(os.tmpdir(), `xero_in_${id}.${ext}`);
-  const outPath = path.join(os.tmpdir(), `xero_out_${id}.mp3`);
-  try {
-    await fs.promises.writeFile(inPath, input);
-    await execFileAsync(
-      'ffmpeg',
-      ['-y', '-i', inPath, '-vn', '-acodec', 'libmp3lame', '-b:a', '128k', outPath],
-      { timeout: 25_000 }
-    );
-    const out = await fs.promises.readFile(outPath);
-    return out.length > 0 ? out : null;
-  } catch {
-    return null;
-  } finally {
-    await fs.promises.unlink(inPath).catch(() => {});
-    await fs.promises.unlink(outPath).catch(() => {});
   }
 }
 
@@ -107,22 +133,36 @@ export async function searchYouTube(query: string, limit = 5): Promise<YouTubeSe
   const trimmed = query.trim();
   const directId = extractYouTubeVideoId(trimmed);
   if (directId) {
+    let title = trimmed;
+    let author: string | undefined;
+    try {
+      const oembed = await fetchJson<{ title?: string; author_name?: string }>(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${directId}`)}&format=json`,
+        {},
+        3500
+      );
+      if (oembed.title) title = oembed.title;
+      if (oembed.author_name) author = oembed.author_name;
+    } catch {
+      // keep raw URL as title fallback
+    }
     return [
       {
         videoId: directId,
         url: `https://www.youtube.com/watch?v=${directId}`,
-        title: trimmed,
+        title,
+        author,
         thumbnail: `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`,
       },
     ];
   }
 
-  // 1) Direct YouTube search HTML scrape (most reliable, no third-party instance downtime)
+  // 1) Direct YouTube search HTML scrape (fast ~500ms, no third-party downtime)
   try {
     const res = await fetch(
       `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`,
       {
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(6000),
         headers: {
           'User-Agent': UA,
           'Accept-Language': 'en-US,en;q=0.9',
@@ -133,19 +173,33 @@ export async function searchYouTube(query: string, limit = 5): Promise<YouTubeSe
       const html = await res.text();
       const results: YouTubeSearchResult[] = [];
       const seen = new Set<string>();
-      const regex = /"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"]+)"\}/g;
-      let match: RegExpExecArray | null;
-      while ((match = regex.exec(html)) !== null && results.length < limit) {
-        const videoId = match[1];
-        if (seen.has(videoId)) continue;
+      const marker = '"videoRenderer":{"videoId":"';
+      let cursor = 0;
+      while (results.length < limit) {
+        const idx = html.indexOf(marker, cursor);
+        if (idx === -1) break;
+        const idStart = idx + marker.length;
+        const videoId = html.slice(idStart, idStart + 11);
+        cursor = idStart + 11;
+        if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || seen.has(videoId)) continue;
         seen.add(videoId);
-        const title = match[2]
+
+        const chunk = html.slice(idx, idx + 3200);
+        const titleMatch = chunk.match(/"title":\{"runs":\[\{"text":"([^"]+)"/);
+        const authorMatch =
+          chunk.match(/"ownerText":\{"runs":\[\{"text":"([^"]+)"/) ||
+          chunk.match(/"longBylineText":\{"runs":\[\{"text":"([^"]+)"/);
+        const title = (titleMatch?.[1] || trimmed)
           .replace(/\\u0026/g, '&')
+          .replace(/\\"/g, '"');
+        const author = authorMatch?.[1]
+          ?.replace(/\\u0026/g, '&')
           .replace(/\\"/g, '"');
         results.push({
           videoId,
           url: `https://www.youtube.com/watch?v=${videoId}`,
           title,
+          author,
           thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
         });
       }
@@ -166,7 +220,7 @@ export async function searchYouTube(query: string, limit = 5): Promise<YouTubeSe
           thumbnail?: string;
           duration?: number;
         }>;
-      }>(`${host}/search?q=${encodeURIComponent(trimmed)}&filter=videos`, {}, 7000);
+      }>(`${host}/search?q=${encodeURIComponent(trimmed)}&filter=videos`, {}, 5000);
       const items = (data.items || [])
         .map((it) => {
           const id = it.url?.split('v=')[1]?.slice(0, 11) || '';
@@ -194,7 +248,7 @@ export async function searchYouTube(query: string, limit = 5): Promise<YouTubeSe
     >(
       `https://inv.nadeko.net/api/v1/search?q=${encodeURIComponent(trimmed)}&type=video`,
       {},
-      7000
+      5000
     );
     return items
       .filter((it) => it.videoId)
@@ -229,7 +283,7 @@ interface CliptoResponse {
   medias?: CliptoMedia[];
 }
 
-async function fetchClipto(targetUrl: string): Promise<CliptoResponse | null> {
+async function fetchClipto(targetUrl: string, timeoutMs = 6000): Promise<CliptoResponse | null> {
   try {
     const data = await fetchJson<CliptoResponse>(
       'https://www.clipto.com/api/youtube',
@@ -243,7 +297,7 @@ async function fetchClipto(targetUrl: string): Promise<CliptoResponse | null> {
         },
         body: JSON.stringify({ url: targetUrl }),
       },
-      12_000
+      timeoutMs
     );
     if (data?.success && Array.isArray(data.medias) && data.medias.length > 0) {
       return data;
@@ -254,193 +308,325 @@ async function fetchClipto(targetUrl: string): Promise<CliptoResponse | null> {
   return null;
 }
 
-async function tryNotubeYouTube(
-  ytUrl: string,
-  mode: 'audio' | 'video'
-): Promise<{ url: string; title?: string; buffer: Buffer } | null> {
+async function resolveNotubeServer(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedNotubeServer && cachedNotubeServer.expiresAt > Date.now()) {
+    return cachedNotubeServer.num;
+  }
   try {
     const pageHtml = await fetch('https://notube.net/en/youtube-app-482', {
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(5000),
       headers: { 'User-Agent': UA },
     })
       .then((r) => (r.ok ? r.text() : ''))
       .catch(() => '');
-    const serverNum =
+    const num =
       pageHtml.match(/https:\/\/s(\d+)\.notube/)?.[1] ||
       pageHtml.match(/var\s+s\s*=\s*["']?(\d+)/)?.[1] ||
       '64';
-    const format = mode === 'audio' ? 'mp3' : 'mp4';
-
-    const rwRes = await fetch(`https://s${serverNum}.notube.net/recover_weight.php`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(10_000),
-      headers: {
-        'User-Agent': UA,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: 'https://notube.net',
-        Referer: 'https://notube.net/',
-      },
-      body: new URLSearchParams({
-        url: ytUrl,
-        format,
-        lang: 'en',
-        subscribed: 'false',
-      }).toString(),
-    });
-    if (!rwRes.ok) return null;
-    const rw = (await rwRes.json()) as {
-      token?: string;
-      name_mp4?: string;
-      titre_mp4?: string;
-      VevoUSA?: string;
-      VideoDuration?: string;
-    };
-    if (!rw.token || rw.VevoUSA === '1' || rw.VideoDuration === '1') return null;
-
-    const rfRes = await fetch(`https://s${serverNum}.notube.net/recover_file.php`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(25_000),
-      headers: {
-        'User-Agent': UA,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: 'https://notube.net',
-        Referer: 'https://notube.net/',
-      },
-      body: new URLSearchParams({
-        url: ytUrl,
-        format,
-        name_mp4: rw.name_mp4 || 'video.mp4',
-        lang: 'en',
-        token: rw.token,
-        subscribed: 'false',
-        playlist: 'false',
-        adblock: 'false',
-      }).toString(),
-    });
-    if (!rfRes.ok) return null;
-    const rf = (await rfRes.json()) as { retour?: string; token?: string };
-    if (rf.retour !== 'OK') return null;
-
-    const dlToken = rf.token || rw.token;
-    const dlPage = await fetch(
-      `https://notube.net/en/download?token=${encodeURIComponent(dlToken)}`,
-      {
-        signal: AbortSignal.timeout(8000),
-        headers: { 'User-Agent': UA },
-      }
-    ).then((r) => (r.ok ? r.text() : ''));
-    const match =
-      dlPage.match(/id="downloadButton"[^>]*href="([^"]+)"/i) ||
-      dlPage.match(/href="([^"]+)"[^>]*id="downloadButton"/i) ||
-      dlPage.match(/href="(https:\/\/s\d+\.notube\.net\/download\.php\?[^"]+)"/i);
-    if (!match?.[1]) return null;
-
-    const dlUrl = match[1].replace(/&amp;/g, '&');
-    const buffer = await downloadToBuffer(dlUrl, 30_000, { Referer: 'https://notube.net/' });
-    if (!buffer) return null;
-
-    const cleanTitle = rw.titre_mp4 ? decodeURIComponent(rw.titre_mp4.replace(/\+/g, ' ')) : undefined;
-    return { url: dlUrl, title: cleanTitle, buffer };
+    cachedNotubeServer = { num, expiresAt: Date.now() + NOTUBE_HOST_TTL_MS };
+    return num;
   } catch {
-    return null;
+    return '64';
   }
 }
 
-async function tryCobalt(
-  targetUrl: string,
-  downloadMode: 'audio' | 'auto'
-): Promise<string | null> {
-  const endpoints = [
-    'https://api.cobalt.tools/',
-    'https://cobalt-api.hyper.lol/',
-  ];
-  for (const endpoint of endpoints) {
+async function tryNotubeYouTube(
+  ytUrl: string,
+  mode: 'audio' | 'video',
+  audioFormat: 'm4a' | 'mp3' = 'm4a'
+): Promise<{ url: string; title?: string; buffer: Buffer; mimetype: string } | null> {
+  const format = mode === 'audio' ? audioFormat : 'mp4';
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const data = await fetchJson<{
-        status?: string;
-        url?: string;
-        picker?: Array<{ url?: string }>;
-      }>(
-        endpoint,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({
-            url: targetUrl,
-            downloadMode,
-            audioFormat: 'mp3',
-            videoQuality: '480',
-          }),
+      const serverNum = await resolveNotubeServer(attempt > 0);
+      const rwRes = await fetch(`https://s${serverNum}.notube.net/recover_weight.php`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(7000),
+        headers: {
+          'User-Agent': UA,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'https://notube.net',
+          Referer: 'https://notube.net/',
         },
-        12_000
+        body: new URLSearchParams({
+          url: ytUrl,
+          format,
+          lang: 'en',
+          subscribed: 'false',
+        }).toString(),
+      });
+      if (!rwRes.ok) continue;
+      const rw = (await rwRes.json()) as {
+        token?: string;
+        name_mp4?: string;
+        titre_mp4?: string;
+        VevoUSA?: string;
+        VideoDuration?: string;
+      };
+      if (!rw.token || rw.VevoUSA === '1' || rw.VideoDuration === '1') return null;
+
+      const rfRes = await fetch(`https://s${serverNum}.notube.net/recover_file.php`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(18_000),
+        headers: {
+          'User-Agent': UA,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'https://notube.net',
+          Referer: 'https://notube.net/',
+        },
+        body: new URLSearchParams({
+          url: ytUrl,
+          format,
+          name_mp4: rw.name_mp4 || 'video.mp4',
+          lang: 'en',
+          token: rw.token,
+          subscribed: 'false',
+          playlist: 'false',
+          adblock: 'false',
+        }).toString(),
+      });
+      if (!rfRes.ok) continue;
+      const rf = (await rfRes.json()) as { retour?: string; token?: string };
+      if (rf.retour !== 'OK') return null;
+
+      const dlToken = rf.token || rw.token;
+      const dlPage = await fetch(
+        `https://notube.net/en/download?token=${encodeURIComponent(dlToken)}`,
+        {
+          signal: AbortSignal.timeout(6000),
+          headers: { 'User-Agent': UA },
+        }
+      ).then((r) => (r.ok ? r.text() : ''));
+      const match =
+        dlPage.match(/id="downloadButton"[^>]*href="([^"]+)"/i) ||
+        dlPage.match(/href="([^"]+)"[^>]*id="downloadButton"/i) ||
+        dlPage.match(/href="(https:\/\/s\d+\.notube\.net\/download\.php\?[^"]+)"/i);
+      if (!match?.[1]) return null;
+
+      const dlUrl = match[1].replace(/&amp;/g, '&');
+      const buffer = await downloadToBuffer(
+        dlUrl,
+        20_000,
+        { Referer: 'https://notube.net/' },
+        mode === 'audio' ? 'audio' : 'video'
       );
-      if (data.url) return data.url;
-      if (data.picker?.[0]?.url) return data.picker[0].url;
+      if (!buffer) return null;
+
+      const cleanTitle = rw.titre_mp4 ? decodeURIComponent(rw.titre_mp4.replace(/\+/g, ' ')) : undefined;
+      const mimetype =
+        mode === 'audio' ? detectAudioMimetype(buffer, audioFormat) : 'video/mp4';
+      return { url: dlUrl, title: cleanTitle, buffer, mimetype };
     } catch {
-      // try next endpoint
+      // retry once with refreshed server host
     }
   }
   return null;
 }
 
+async function resolveSoundCloudClientId(forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh && cachedSoundCloudClient && cachedSoundCloudClient.expiresAt > Date.now()) {
+    return cachedSoundCloudClient.id;
+  }
+  try {
+    const html = await fetch('https://soundcloud.com/', {
+      signal: AbortSignal.timeout(5000),
+      headers: { 'User-Agent': UA },
+    }).then((r) => (r.ok ? r.text() : ''));
+    const scriptUrls = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)]
+      .map((m) => m[1])
+      .slice(-5);
+    for (const sUrl of scriptUrls.reverse()) {
+      const js = await fetch(sUrl, { signal: AbortSignal.timeout(5000) })
+        .then((r) => (r.ok ? r.text() : ''))
+        .catch(() => '');
+      const m = js.match(/client_id\s*:\s*"([A-Za-z0-9]{20,40})"/);
+      if (m?.[1]) {
+        cachedSoundCloudClient = { id: m[1], expiresAt: Date.now() + SOUNDCLOUD_CLIENT_TTL_MS };
+        return m[1];
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function remuxHlsAudioToBuffer(m3u8Url: string, isMp3: boolean): Promise<Buffer | null> {
+  const id = crypto.randomBytes(6).toString('hex');
+  const ext = isMp3 ? 'mp3' : 'm4a';
+  const outPath = path.join(os.tmpdir(), `xero_sc_${id}.${ext}`);
+  try {
+    const args = isMp3
+      ? ['-y', '-i', m3u8Url, '-vn', '-c:a', 'copy', '-f', 'mp3', outPath]
+      : ['-y', '-i', m3u8Url, '-vn', '-c:a', 'copy', outPath];
+    await execFileAsync('ffmpeg', args, { timeout: 14_000 });
+    const out = await fs.promises.readFile(outPath);
+    if (isValidMediaBuffer(out, 'audio')) return out;
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await fs.promises.unlink(outPath).catch(() => {});
+  }
+}
+
+async function trySoundCloudAudio(
+  query: string
+): Promise<{ url: string; title: string; buffer: Buffer; mimetype: string; thumbnail?: string } | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const clientId = await resolveSoundCloudClientId(attempt > 0);
+      if (!clientId) return null;
+
+      const searchRes = await fetchJson<{
+        collection?: Array<{
+          title?: string;
+          duration?: number;
+          artwork_url?: string;
+          permalink_url?: string;
+          media?: {
+            transcodings?: Array<{
+              url?: string;
+              format?: { protocol?: string; mime_type?: string };
+            }>;
+          };
+        }>;
+      }>(
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=8`,
+        {},
+        5000
+      );
+
+      for (const tr of searchRes.collection || []) {
+        if ((tr.duration || 0) < 40_000 || !tr.media?.transcodings?.length) continue;
+        const prog = tr.media.transcodings.find((x) => x.url && x.format?.protocol === 'progressive');
+        const hls = tr.media.transcodings.find((x) => x.url && x.format?.protocol === 'hls');
+        const picked = prog || hls;
+        if (!picked?.url) continue;
+
+        const streamMeta = await fetchJson<{ url?: string }>(
+          `${picked.url}?client_id=${clientId}`,
+          {},
+          5000
+        );
+        if (!streamMeta.url) continue;
+
+        const isMp3 = /mpeg/i.test(picked.format?.mime_type || '');
+        if (picked.format?.protocol === 'progressive') {
+          const buf = await downloadToBuffer(streamMeta.url, 15_000, {}, 'audio');
+          if (buf) {
+            return {
+              url: tr.permalink_url || streamMeta.url,
+              title: tr.title || query,
+              buffer: buf,
+              mimetype: detectAudioMimetype(buf, isMp3 ? 'mp3' : 'm4a'),
+              thumbnail: tr.artwork_url || undefined,
+            };
+          }
+        } else {
+          const buf = await remuxHlsAudioToBuffer(streamMeta.url, isMp3);
+          if (buf) {
+            return {
+              url: tr.permalink_url || streamMeta.url,
+              title: tr.title || query,
+              buffer: buf,
+              mimetype: detectAudioMimetype(buf, isMp3 ? 'mp3' : 'm4a'),
+              thumbnail: tr.artwork_url || undefined,
+            };
+          }
+        }
+      }
+      return null;
+    } catch {
+      // retry once with refreshed client_id
+    }
+  }
+  return null;
+}
+
+async function tryCliptoFastAudio(
+  ytUrl: string
+): Promise<{ url: string; title?: string; buffer: Buffer; mimetype: string; thumbnail?: string } | null> {
+  const clipto = await fetchClipto(ytUrl, 5000);
+  if (!clipto?.medias?.length) return null;
+  const audioCandidates = clipto.medias
+    .filter((m) => m.url && m.type === 'audio')
+    .sort((a, b) => {
+      const aM4a = (a.ext || a.extension) === 'm4a' ? 1 : 0;
+      const bM4a = (b.ext || b.extension) === 'm4a' ? 1 : 0;
+      if (aM4a !== bM4a) return bM4a - aM4a;
+      return (b.bitrate || 0) - (a.bitrate || 0);
+    });
+  const top = audioCandidates[0];
+  if (!top?.url) return null;
+  const rawBuf = await downloadToBuffer(top.url, 10_000, {}, 'audio');
+  if (!rawBuf) return null;
+  const ext = (top.ext || top.extension || 'm4a').toLowerCase();
+  return {
+    url: top.url,
+    title: clipto.title,
+    buffer: rawBuf,
+    mimetype: detectAudioMimetype(rawBuf, ext === 'mp3' ? 'mp3' : 'm4a'),
+    thumbnail: clipto.thumbnail,
+  };
+}
+
 export async function downloadYouTube(
   queryOrUrl: string,
-  mode: 'audio' | 'video'
+  mode: 'audio' | 'video',
+  prefetchedTrack?: YouTubeSearchResult
 ): Promise<MediaDownloadResult | { error: string; fallbackUrl?: string; title?: string }> {
-  const results = await searchYouTube(queryOrUrl, 1);
-  if (results.length === 0) {
+  const track = prefetchedTrack || (await searchYouTube(queryOrUrl, 1))[0];
+  if (!track) {
     return {
       error: `Could not find "${queryOrUrl}" on YouTube.`,
       fallbackUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(queryOrUrl)}`,
     };
   }
-  const track = results[0];
   const ytUrl = track.url;
   const videoId = track.videoId;
 
-  // Provider 1: Clipto (verify buffer downloads cleanly!)
-  const clipto = await fetchClipto(ytUrl);
-  if (clipto?.medias?.length) {
-    if (mode === 'audio') {
-      const audioCandidates = clipto.medias
-        .filter((m) => m.url && m.type === 'audio')
-        .sort((a, b) => {
-          const aM4a = (a.ext || a.extension) === 'm4a' ? 1 : 0;
-          const bM4a = (b.ext || b.extension) === 'm4a' ? 1 : 0;
-          if (aM4a !== bM4a) return bM4a - aM4a;
-          return (b.bitrate || 0) - (a.bitrate || 0);
-        });
-      for (const aud of audioCandidates) {
-        const rawBuf = await downloadToBuffer(aud.url!, 25_000);
-        if (!rawBuf) continue;
-        const ext = (aud.ext || aud.extension || 'm4a').toLowerCase();
-        if (ext === 'mp3') {
-          return {
-            title: clipto.title || track.title,
-            mediaType: 'audio',
-            url: aud.url!,
-            buffer: rawBuf,
-            mimetype: 'audio/mpeg',
-            sourceUrl: ytUrl,
-            thumbnail: clipto.thumbnail || track.thumbnail,
-          };
-        }
-        const mp3Buf = await convertBufferToMp3(rawBuf, ext === 'opus' ? 'webm' : ext);
-        return {
-          title: clipto.title || track.title,
-          mediaType: 'audio',
-          url: aud.url!,
-          buffer: mp3Buf || rawBuf,
-          mimetype: mp3Buf ? 'audio/mpeg' : 'audio/mp4',
-          sourceUrl: ytUrl,
-          thumbnail: clipto.thumbnail || track.thumbnail,
-        };
-      }
-    } else {
-      // Prefer progressive muxed streams (has audioQuality on video entry) before raw mp4s
+  if (mode === 'audio') {
+    const scQuery =
+      track.author && !track.title.toLowerCase().includes(track.author.toLowerCase())
+        ? `${track.author} ${track.title}`
+        : track.title || queryOrUrl;
+
+    // Race fast direct YouTube extractors first (Notube M4A + Clipto fast M4A)
+    const fastWinner = await Promise.any([
+      tryNotubeYouTube(ytUrl, 'audio', 'm4a').then((r) => (r ? { ...r, source: 'notube' } : Promise.reject(new Error('notube')))),
+      tryCliptoFastAudio(ytUrl).then((r) => (r ? { ...r, source: 'clipto' } : Promise.reject(new Error('clipto')))),
+    ]).catch(() => null);
+
+    if (fastWinner) {
+      return {
+        title: fastWinner.title || track.title,
+        mediaType: 'audio',
+        url: fastWinner.url,
+        buffer: fastWinner.buffer,
+        mimetype: fastWinner.mimetype,
+        sourceUrl: ytUrl,
+        thumbnail: ('thumbnail' in fastWinner && fastWinner.thumbnail) || track.thumbnail,
+      };
+    }
+
+    // Immediate SoundCloud fallback (works even for VevoUSA tracks blocked by YouTube converters!)
+    const scRes = await trySoundCloudAudio(scQuery);
+    if (scRes) {
+      return {
+        title: scRes.title || track.title,
+        mediaType: 'audio',
+        url: scRes.url,
+        buffer: scRes.buffer,
+        mimetype: scRes.mimetype,
+        sourceUrl: ytUrl,
+        thumbnail: scRes.thumbnail || track.thumbnail,
+      };
+    }
+  } else {
+    // Video mode: Clipto muxed MP4 -> NoTube MP4
+    const clipto = await fetchClipto(ytUrl, 7000);
+    if (clipto?.medias?.length) {
       const videoCandidates = clipto.medias
         .filter((m) => m.url && m.type === 'video' && (m.audioQuality || /mp4/i.test(m.ext || m.extension || '')))
         .sort((a, b) => {
@@ -451,13 +637,14 @@ export async function downloadYouTube(
           const b360 = b.quality === '360p' ? 2 : b.quality === '720p' ? 1 : 0;
           return b360 - a360;
         });
-      for (const vid of videoCandidates) {
-        const vidBuf = await downloadToBuffer(vid.url!, 25_000);
+      const vid = videoCandidates[0];
+      if (vid?.url) {
+        const vidBuf = await downloadToBuffer(vid.url, 20_000, {}, 'video');
         if (vidBuf) {
           return {
             title: clipto.title || track.title,
             mediaType: 'video',
-            url: vid.url!,
+            url: vid.url,
             buffer: vidBuf,
             mimetype: 'video/mp4',
             sourceUrl: ytUrl,
@@ -466,124 +653,51 @@ export async function downloadYouTube(
         }
       }
     }
-  }
 
-  // Provider 2: noTube (dedicated converter CDN, works great for non-VevoUSA tracks)
-  const notubeRes = await tryNotubeYouTube(ytUrl, mode);
-  if (notubeRes) {
-    return {
-      title: notubeRes.title || track.title,
-      mediaType: mode,
-      url: notubeRes.url,
-      buffer: notubeRes.buffer,
-      mimetype: mode === 'audio' ? 'audio/mpeg' : 'video/mp4',
-      sourceUrl: ytUrl,
-      thumbnail: track.thumbnail,
-    };
-  }
-
-  // Provider 3+: Backup REST APIs (check buffer actually downloads!)
-  const candidateUrls: Array<{ url: string; title?: string; isMp4AudioSource?: boolean }> = [];
-
-  // DavidCyril (capped guest limit - only used after Clipto & noTube)
-  try {
-    const ep = mode === 'audio' ? 'ytmp3' : 'ytmp4';
-    const d = await fetchJson<{
-      success?: boolean;
-      result?: { download_url?: string; url?: string; title?: string };
-    }>(`https://apis.davidcyriltech.my.id/download/${ep}?url=${encodeURIComponent(ytUrl)}`, {}, 10_000);
-    const u = d.result?.download_url || d.result?.url;
-    if (d.success && u) candidateUrls.push({ url: u, title: d.result?.title });
-  } catch {
-    // continue
-  }
-
-  if (mode === 'audio' && candidateUrls.length === 0) {
-    try {
-      const d = await fetchJson<{
-        success?: boolean;
-        result?: { download_url?: string; url?: string; title?: string };
-      }>(`https://apis.davidcyriltech.my.id/download/ytmp4?url=${encodeURIComponent(ytUrl)}`, {}, 10_000);
-      const u = d.result?.download_url || d.result?.url;
-      if (d.success && u) candidateUrls.push({ url: u, title: d.result?.title, isMp4AudioSource: true });
-    } catch {
-      // continue
-    }
-  }
-
-  // vreden / siputzx / giftedtech / agatz / cobalt / piped / invidious fallbacks
-  if (candidateUrls.length === 0) {
-    try {
-      const ep = mode === 'audio' ? 'ytmp3' : 'ytmp4';
-      const d = await fetchJson<{
-        result?: { download?: { url?: string }; title?: string; metadata?: { title?: string } };
-        data?: { download?: { url?: string }; url?: string; title?: string };
-      }>(`https://api.vreden.my.id/api/${ep}?url=${encodeURIComponent(ytUrl)}`, {}, 8_000);
-      const u = d.result?.download?.url || d.data?.download?.url || d.data?.url;
-      if (u) candidateUrls.push({ url: u, title: d.result?.metadata?.title || d.result?.title || d.data?.title });
-    } catch {
-      // continue
-    }
-  }
-
-  if (candidateUrls.length === 0) {
-    const cUrl = await tryCobalt(ytUrl, mode === 'audio' ? 'audio' : 'auto');
-    if (cUrl) candidateUrls.push({ url: cUrl });
-  }
-
-  if (candidateUrls.length === 0) {
-    for (const host of ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de']) {
-      try {
-        const streamData = await fetchJson<{
-          title?: string;
-          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-          videoStreams?: Array<{ url?: string; mimeType?: string; videoOnly?: boolean }>;
-        }>(`${host}/streams/${videoId}`, {}, 8_000);
-        if (mode === 'audio') {
-          const best = (streamData.audioStreams || []).find((s) => s.url);
-          if (best?.url) {
-            candidateUrls.push({ url: best.url, title: streamData.title });
-            break;
-          }
-        } else {
-          const best = (streamData.videoStreams || []).find(
-            (s) => s.url && !s.videoOnly && /mp4/i.test(s.mimeType || '')
-          );
-          if (best?.url) {
-            candidateUrls.push({ url: best.url, title: streamData.title });
-            break;
-          }
-        }
-      } catch {
-        // next host
-      }
-    }
-  }
-
-  for (const cand of candidateUrls) {
-    const buffer = await downloadToBuffer(cand.url, 25_000);
-    if (!buffer) continue;
-    if (mode === 'audio' && cand.isMp4AudioSource) {
-      const mp3Buf = await convertBufferToMp3(buffer, 'mp4');
+    const notubeVid = await tryNotubeYouTube(ytUrl, 'video');
+    if (notubeVid) {
       return {
-        title: cand.title || track.title,
-        mediaType: 'audio',
-        url: cand.url,
-        buffer: mp3Buf || buffer,
-        mimetype: mp3Buf ? 'audio/mpeg' : 'audio/mp4',
+        title: notubeVid.title || track.title,
+        mediaType: 'video',
+        url: notubeVid.url,
+        buffer: notubeVid.buffer,
+        mimetype: 'video/mp4',
         sourceUrl: ytUrl,
         thumbnail: track.thumbnail,
       };
     }
-    return {
-      title: cand.title || track.title,
-      mediaType: mode,
-      url: cand.url,
-      buffer,
-      mimetype: mode === 'audio' ? 'audio/mpeg' : 'video/mp4',
-      sourceUrl: ytUrl,
-      thumbnail: track.thumbnail,
-    };
+  }
+
+  // Piped stream fallback (fast timeout)
+  for (const host of ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de']) {
+    try {
+      const streamData = await fetchJson<{
+        title?: string;
+        audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+        videoStreams?: Array<{ url?: string; mimeType?: string; videoOnly?: boolean }>;
+      }>(`${host}/streams/${videoId}`, {}, 5_000);
+      const bestUrl =
+        mode === 'audio'
+          ? (streamData.audioStreams || []).find((s) => s.url && /mp4|m4a/i.test(s.mimeType || ''))?.url ||
+            (streamData.audioStreams || []).find((s) => s.url)?.url
+          : (streamData.videoStreams || []).find((s) => s.url && !s.videoOnly && /mp4/i.test(s.mimeType || ''))?.url;
+      if (bestUrl) {
+        const buf = await downloadToBuffer(bestUrl, 15_000, {}, mode);
+        if (buf) {
+          return {
+            title: streamData.title || track.title,
+            mediaType: mode,
+            url: bestUrl,
+            buffer: buf,
+            mimetype: mode === 'audio' ? detectAudioMimetype(buf, 'm4a') : 'video/mp4',
+            sourceUrl: ytUrl,
+            thumbnail: track.thumbnail,
+          };
+        }
+      }
+    } catch {
+      // next host
+    }
   }
 
   return {

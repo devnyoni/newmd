@@ -27,5 +27,7 @@ services:
         value: "100"
       - key: GITHUB_UPDATE_REPO
         value: https://github.com/devnyoni/newmd
+      - key: MONGODB_URI
+        sync: false
       - key: BOT_SERVERS
         sync: false

@@ -71,6 +71,7 @@ export const HerokuDeploySection: React.FC = () => {
       },
       { key: 'CHANNEL_URL', value: BOT_CONFIG.channelUrl, note: 'Official channel invite link' },
       { key: 'KEEP_ALIVE_URL', value: keepAliveUrl, note: 'Self-ping URL (prevents sleeping)' },
+      { key: 'MONGODB_URI', value: '<your Mongoose / MongoDB URL>', note: 'Keeps all paired bots online 24/7 & fast' },
       { key: 'SESSION_ID', value: '<paste from Export ID>', note: 'Keeps login after dyno restarts' },
       { key: 'GEMINI_API_KEY', value: '<your Gemini key>', note: 'Enables .ai & .chatbot replies' },
     ],
