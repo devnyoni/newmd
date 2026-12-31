@@ -9,7 +9,7 @@
     "floodLimit": 6,
     "floodWindowSec": 10,
     "stats": {
-      "totalMessages": 6,
+      "totalMessages": 7,
       "spamBlocked": 0,
       "linksBlocked": 0,
       "warningsIssued": 0,

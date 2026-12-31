@@ -47,7 +47,7 @@ import { autoUpdater } from './autoUpdater.ts';
 import { pluginLoader } from './pluginLoader.ts';
 import { ANY_LINK_REGEX, gcSecurity } from './gcSecurity.ts';
 import { getCurrentZoneDateTime, groupSchedule, parseTimeHHMM } from './groupSchedule.ts';
-import { buildCompactPingCaption, renderXeroPingCardBuffer } from './pingCard.ts';
+import { buildCompactPingCaption, renderXeroPingAnimatedBuffer, renderXeroPingCardBuffer } from './pingCard.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -57,6 +57,7 @@ export interface CommandReply {
   imageBuffer?: Buffer;
   videoUrl?: string;
   videoBuffer?: Buffer;
+  gifPlayback?: boolean;
   audioUrl?: string;
   audioBuffer?: Buffer;
   mimetype?: string;
@@ -1186,6 +1187,14 @@ export async function runCoreCommand(params: {
       mode: settings.mode,
       connectionStatus: resolvedStatus,
     };
+    const animatedBuffer = await renderXeroPingAnimatedBuffer(cardInput);
+    if (animatedBuffer) {
+      return {
+        text: buildCompactPingCaption(cardInput),
+        videoBuffer: animatedBuffer,
+        gifPlayback: true,
+      };
+    }
     const imageBuffer = await renderXeroPingCardBuffer(cardInput);
     return {
       text: buildCompactPingCaption(cardInput),
@@ -2751,7 +2760,7 @@ async function sendChatPresenceSafe(
   await sock.sendPresenceUpdate(state, target).catch(() => {});
 }
 
-const STATUS_LIKE_EMOJIS = ['❤️', '🔥', '👍', '😍', '👏', '✨'];
+const STATUS_LIKE_EMOJIS = ['🙏', '👍', '🤝', '❤️', '✨', '👏', '😊', '🌟', '💯', '🫡'];
 
 function extractMessageLinkTarget(msg: WAMessage, fallbackText: string): string {
   const m = normalizeMessageContent(msg.message) || unwrapMessage(msg.message);
@@ -2942,62 +2951,110 @@ export async function handleWhatsAppMessage(params: {
       }
 
       if (settings.statuslike) {
-        const authorParticipant = rawParticipant || altParticipant;
-        if (!authorParticipant && !resolvedStatusPn) return;
+        const authorRaw = rawParticipant || altParticipant;
+        if (!authorRaw && !resolvedStatusPn) return;
 
         const ownPn = `${sessionPhone}@s.whatsapp.net`;
         const ownIdPn = sock.user?.id && isValidHumanPnJid(sock.user.id) ? jidNormalizedUser(sock.user.id) : ownPn;
         const ownLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
+        const authorNorm = authorRaw ? jidNormalizedUser(authorRaw) : '';
+        const resolvedPnNorm =
+          resolvedStatusPn && isValidHumanPnJid(resolvedStatusPn) ? jidNormalizedUser(resolvedStatusPn) : '';
 
-        // Include both PN & LID JIDs so USync device lookup finds the author regardless of addressing mode
-        const primaryList = new Set<string>();
-        if (authorParticipant) primaryList.add(jidNormalizedUser(authorParticipant));
-        if (resolvedStatusPn && isValidHumanPnJid(resolvedStatusPn)) {
-          primaryList.add(jidNormalizedUser(resolvedStatusPn));
-        }
-        primaryList.add(ownIdPn);
-        if (ownLid) primaryList.add(ownLid);
-
-        const fallbackList = new Set<string>();
-        if (resolvedStatusPn && isValidHumanPnJid(resolvedStatusPn)) {
-          fallbackList.add(jidNormalizedUser(resolvedStatusPn));
-        } else if (authorParticipant) {
-          fallbackList.add(jidNormalizedUser(authorParticipant));
-        }
-        fallbackList.add(ownIdPn);
+        // Small pause after read receipt so WhatsApp registers the view before the reaction stanza
+        await new Promise((r) => setTimeout(r, 500));
 
         const emoji = pickRandom(STATUS_LIKE_EMOJIS);
-        const reactKey: WAMessageKey = {
-          remoteJid: 'status@broadcast',
-          id: msg.key.id,
-          fromMe: false,
-          participant: authorParticipant || resolvedStatusPn || undefined,
-        };
 
-        const sendStatusReact = async (list: string[]) => {
-          const sent = await sock.sendMessage(
-            'status@broadcast',
-            { react: { text: emoji, key: reactKey } },
-            { statusJidList: list }
-          );
-          rememberBotSentId(sent?.key?.id);
+        // Build clean, non-mixed addressing-mode attempts so Baileys v7 groupSenderIdentity matches statusJidList
+        type ReactAttempt = {
+          label: string;
+          participant: string;
+          statusJidList: string[];
+          mode: 'lid' | 'pn';
         };
+        const attempts: ReactAttempt[] = [];
 
-        const pArr = Array.from(primaryList).filter(Boolean);
-        const fArr = Array.from(fallbackList).filter(Boolean);
-        try {
-          await sendStatusReact(pArr);
-          onLog(`[${sessionPhone}] Auto-liked status from +${displaySender} (${emoji})`);
-        } catch (err1: unknown) {
+        if (authorNorm && authorNorm.endsWith('@lid')) {
+          const list = [authorNorm, ...(ownLid ? [ownLid] : [])];
+          attempts.push({ label: 'lid', participant: authorNorm, statusJidList: list, mode: 'lid' });
+        }
+        if (resolvedPnNorm) {
+          const list = [resolvedPnNorm, ownIdPn];
+          attempts.push({ label: 'pn', participant: resolvedPnNorm, statusJidList: list, mode: 'pn' });
+        } else if (authorNorm && !authorNorm.endsWith('@lid')) {
+          const list = [authorNorm, ownIdPn];
+          attempts.push({ label: 'pn-raw', participant: authorNorm, statusJidList: list, mode: 'pn' });
+        }
+
+        let liked = false;
+        let lastErr = '';
+        for (const attempt of attempts) {
+          const reactKey: WAMessageKey = {
+            remoteJid: 'status@broadcast',
+            id: msg.key.id,
+            fromMe: false,
+            participant: attempt.participant,
+          };
+          const reactionMsg = {
+            reactionMessage: {
+              key: reactKey,
+              text: emoji,
+              senderTimestampMs: Date.now(),
+            },
+          };
           try {
-            if (fArr.length > 0 && fArr.join(',') !== pArr.join(',')) {
-              await sendStatusReact(fArr);
-              onLog(`[${sessionPhone}] Auto-liked status (fallback) from +${displaySender} (${emoji})`);
-              return;
+            if (typeof sock.relayMessage === 'function') {
+              const relayId = await sock.relayMessage('status@broadcast', reactionMsg, {
+                statusJidList: attempt.statusJidList,
+                additionalAttributes: { addressing_mode: attempt.mode },
+              });
+              if (typeof relayId === 'string') rememberBotSentId(relayId);
+            } else {
+              const sent = await sock.sendMessage(
+                'status@broadcast',
+                { react: { text: emoji, key: reactKey } },
+                { statusJidList: attempt.statusJidList }
+              );
+              rememberBotSentId(sent?.key?.id);
             }
-            throw err1;
-          } catch (err2: unknown) {
-            onLog(`[${sessionPhone}] Status-like skipped for +${displaySender}: ${err2 instanceof Error ? err2.message : String(err2)}`);
+            liked = true;
+            onLog(`[${sessionPhone}] Auto-liked status from +${displaySender} (${emoji}) via ${attempt.label}`);
+            break;
+          } catch (err: unknown) {
+            lastErr = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        if (!liked) {
+          const fallbackParticipant = authorNorm || resolvedPnNorm;
+          const fallbackList = Array.from(
+            new Set([fallbackParticipant, resolvedPnNorm, ownIdPn, ownLid].filter(Boolean))
+          );
+          try {
+            const sent = await sock.sendMessage(
+              'status@broadcast',
+              {
+                react: {
+                  text: emoji,
+                  key: {
+                    remoteJid: 'status@broadcast',
+                    id: msg.key.id,
+                    fromMe: false,
+                    participant: fallbackParticipant,
+                  },
+                },
+              },
+              { statusJidList: fallbackList }
+            );
+            rememberBotSentId(sent?.key?.id);
+            onLog(`[${sessionPhone}] Auto-liked status (sendMessage fallback) from +${displaySender} (${emoji})`);
+          } catch (finalErr: unknown) {
+            onLog(
+              `[${sessionPhone}] Status-like failed for +${displaySender}: ${
+                finalErr instanceof Error ? finalErr.message : lastErr || String(finalErr)
+              }`
+            );
           }
         }
       }
@@ -5995,6 +6052,7 @@ export async function handleWhatsAppMessage(params: {
         {
           video: result.videoBuffer ? result.videoBuffer : { url: result.videoUrl! },
           mimetype: 'video/mp4',
+          ...(result.gifPlayback ? { gifPlayback: true } : {}),
           caption: result.text,
           contextInfo,
         },

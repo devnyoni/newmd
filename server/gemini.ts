@@ -49,6 +49,40 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedClient;
 }
 
+const CHATBOT_RESPECTFUL_EMOJIS = ['😊', '🙏', '✨', '👍', '🤝', '🌟', '👏', '🫡'];
+const EMOJI_DETECT_RE = /\p{Extended_Pictographic}/gu;
+
+function formatShortChatbotReply(text: string): string {
+  let clean = text.replace(/\n{2,}/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return clean;
+
+  // Keep replies short & clear (1-2 crisp sentences max) unless sharing a link/number
+  const hasLink = /https?:\/\/\S+/i.test(clean);
+  if (!hasLink && clean.length > 190) {
+    const sentences = clean.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) || [clean];
+    let picked = '';
+    for (const s of sentences) {
+      const candidate = (picked + s).trim();
+      if (picked && candidate.length > 185) break;
+      picked = candidate;
+      if (sentences.indexOf(s) >= 1) break;
+    }
+    clean = picked || clean.slice(0, 180).trim();
+    if (!/[.!?…\p{Extended_Pictographic}]$/u.test(clean)) {
+      clean += '.';
+    }
+  }
+
+  // Always include at least 1 respectful emoji (1–2 total)
+  const existingEmojis = clean.match(EMOJI_DETECT_RE) || [];
+  if (existingEmojis.length === 0) {
+    const em = CHATBOT_RESPECTFUL_EMOJIS[Math.floor(Math.random() * CHATBOT_RESPECTFUL_EMOJIS.length)];
+    clean = `${clean} ${em}`;
+  }
+
+  return clean;
+}
+
 function buildChatbotSystemInstruction(botName: string): string {
   return [
     `You are ${CHATBOT_NAME}, the fast WhatsApp AI assistant of ${CHATBOT_TEAM} (${botName}).`,
@@ -56,7 +90,8 @@ function buildChatbotSystemInstruction(botName: string): string {
     `Official owner WhatsApp number: +${OWNER_NUMBER} (https://wa.me/${OWNER_NUMBER}).`,
     `Official WhatsApp Channel link: ${CHANNEL_URL}`,
     `If asked about the owner or contact, always give +${OWNER_NUMBER}. If asked for a link or channel, always send ${CHANNEL_URL}.`,
-    `Reply naturally in the user's language (Swahili or English) in 1 to 3 crisp, helpful sentences.`,
+    `Reply VERY SHORT and CLEAR in the user's language (Swahili or English): maximum 1 to 2 brief sentences, no long paragraphs or bullet lists.`,
+    `Always include 1 or 2 respectful, friendly emojis (e.g. 😊, 🙏, 👍, ✨, 🤝).`,
   ].join(' ');
 }
 
@@ -125,22 +160,22 @@ function matchQuickGreeting(prompt: string): string | null {
     const isSwahili = /^(oy|oya|mambo|mambo vipi|vipi|niaje|sasa|habari|habari yako|za |salama|shikamoo|mkuu)/.test(clean);
     if (isSwahili) {
       const pool = [
-        `Poa kabisa! Niambie nikusaidie nini leo? ⚡`,
-        `Salama sana! Niko hapa — uliza chochote nikujibu chapu. 💬`,
-        `Fresh kabisa! Tupo pamoja, una swali gani? 🤖`,
+        `Poa kabisa! Nikusaidie nini leo? 😊`,
+        `Salama sana! Uliza chochote nikujibu chapu. 🙏✨`,
+        `Fresh kabisa! Una swali gani leo? 👍`,
       ];
       return pool[Math.floor(Math.random() * pool.length)];
     }
     const enPool = [
-      `Hey! I'm *${CHATBOT_NAME}* — how can I help you today? ⚡`,
-      `Hello! Ready whenever you are. Ask me anything! 💬`,
+      `Hey! I'm *${CHATBOT_NAME}* — how can I help you? 😊`,
+      `Hello! Ask me anything anytime. ✨👍`,
     ];
     return enPool[Math.floor(Math.random() * enPool.length)];
   }
   if (/^(asante|asanteni|shukran|thanks|thank you|thx|poa|sawa|ok|okay|nzuri)$/.test(clean)) {
     return /^thanks|thank you|thx|ok|okay$/.test(clean)
-      ? `You're welcome! Let me know if you need anything else. ⚡`
-      : `Karibu sana! Niko tayari muda wowote ukihitaji msaada. ⚡`;
+      ? `You're welcome! Happy to help anytime. 🙏😊`
+      : `Karibu sana! Niko tayari muda wowote. 🙏✨`;
   }
   return null;
 }
@@ -679,15 +714,17 @@ export async function askChatbotReply(
 
   const sys = buildChatbotSystemInstruction(botName);
   const recentShort = recent.slice(-2);
+  const shortInstruction = `${trimmed} (Jibu kwa ufupi sana: sentensi 1-2 fupi tu, na weka emoji 1-2 za heshima.)`;
   const novaInput = recentShort.length
-    ? `${recentShort.map((t) => `${t.role === 'user' ? 'User' : CHATBOT_NAME}: ${t.text}`).join(' | ')} | User: ${trimmed}`
-    : trimmed;
+    ? `${recentShort.map((t) => `${t.role === 'user' ? 'User' : CHATBOT_NAME}: ${t.text}`).join(' | ')} | User: ${shortInstruction}`
+    : shortInstruction;
 
   // Primary API: https://api.silatech.site/ai/nova?q=... (rebranded 100% as NYONI-TECH / NYONI-TECH TEAM)
   const novaReply = await askSilaAI(novaInput, 5000);
   if (novaReply) {
-    saveTurn(trimmed, novaReply);
-    return { text: novaReply };
+    const concise = formatShortChatbotReply(novaReply);
+    saveTurn(trimmed, concise);
+    return { text: concise };
   }
 
   // Fallback only if Nova endpoint fails or times out
@@ -709,7 +746,7 @@ export async function askChatbotReply(
       );
       const out = interaction.output_text?.trim();
       if (out) {
-        const branded = brandReplyAsNyoniTech(out);
+        const branded = formatShortChatbotReply(brandReplyAsNyoniTech(out));
         saveTurn(trimmed, branded);
         return { text: branded };
       }
@@ -720,8 +757,9 @@ export async function askChatbotReply(
 
   const freeReply = await askFreeAIFallback(contextInput, sys, 4500);
   if (freeReply) {
-    saveTurn(trimmed, freeReply);
-    return { text: freeReply };
+    const concise = formatShortChatbotReply(freeReply);
+    saveTurn(trimmed, concise);
+    return { text: concise };
   }
 
   return null;
