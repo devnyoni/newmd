@@ -226,6 +226,7 @@ function adaptHandlerFunction(
 
       const mObj: Record<string, unknown> = {
         chat: chatId,
+        from: chatId,
         sender: senderJid,
         fromMe: Boolean(ctx.msg?.key?.fromMe),
         isGroup: ctx.isGroup,
@@ -249,6 +250,19 @@ function adaptHandlerFunction(
                   const sent = await target.sendMessage(jid, content, options);
                   ctx.onSentMessage?.(sent?.key?.id);
                   return sent;
+                };
+              }
+              if (prop === 'relayMessage') {
+                return async (
+                  jid: string,
+                  message: Parameters<WASocket['relayMessage']>[1],
+                  options: Parameters<WASocket['relayMessage']>[2]
+                ) => {
+                  const msgId = await target.relayMessage(jid, message, options);
+                  if (typeof msgId === 'string') {
+                    ctx.onSentMessage?.(msgId);
+                  }
+                  return msgId;
                 };
               }
               return Reflect.get(target, prop, receiver);
@@ -281,6 +295,9 @@ function adaptHandlerFunction(
       const out = await fn(mObj, {
         conn: connProxy,
         sock: connProxy,
+        from: chatId,
+        sender: senderJid,
+        quoted,
         text: ctx.rawArgs,
         args: ctx.args,
         usedPrefix: ctx.prefix,
